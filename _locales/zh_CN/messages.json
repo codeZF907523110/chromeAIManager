@@ -3,7 +3,7 @@
     "message": "星猫 - AI 浏览器管家"
   },
   "extDescription": {
-    "message": "一句话让 AI 管理窗口、标签页、历史记录、书签、分组，支持截屏录屏，也能自动点击、填表操作网页；内置 Gemini Nano 离线可用，云端模型可选"
+    "message": "对话式 AI 浏览器管家：一句话管理窗口、标签页、书签与历史；模拟人工点击、填表、翻页，自动完成复杂页面操作；智能理解页面内容（含跨域框架），梳理网站/网页并一键导出 PDF/Word/Excel/PPT；隐私安全，Gemini Nano 离线可用，云端模型可选"
   },
   "extCommandOpen": {
     "message": "打开 AI 命令面板"

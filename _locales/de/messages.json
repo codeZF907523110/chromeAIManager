@@ -3,7 +3,7 @@
     "message": "StarCat - KI-Browser-Assistent"
   },
   "extDescription": {
-    "message": "Fenster, Tabs, Chronik, Lesezeichen, Gruppen, Screenshots, Aufnahmen; Klicks & Formulare. Gemini Nano offline, Cloud optional"
+    "message": "Browser per Chat steuern: Tabs, Lesezeichen, Chronik; Klicks & Formulare wie ein Mensch; Export als PDF/Word/Excel/PPT; Nano offline"
   },
   "extCommandOpen": {
     "message": "KI-Befehlsfeld öffnen"

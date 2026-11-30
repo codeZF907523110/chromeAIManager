@@ -4,7 +4,7 @@
     "description": "Extension display name"
   },
   "extDescription": {
-    "message": "Handles windows, tabs, history, bookmarks, groups, screenshots & recordings, clicks & forms. Gemini Nano offline, cloud optional",
+    "message": "Run your browser by chat: tabs, bookmarks, history; human-like clicks & forms; export pages to PDF/Word/Excel/PPT; Nano offline",
     "description": "Extension description shown in the store and extension list"
   },
   "extCommandOpen": {

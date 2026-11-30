@@ -3,7 +3,7 @@
     "message": "StarCat - Asistente de Navegación con IA"
   },
   "extDescription": {
-    "message": "Ventanas, pestañas, historial, marcadores, grupos, capturas, grabaciones; clics y formularios. Gemini Nano offline, nube opcional"
+    "message": "Controla el navegador por chat: pestañas, marcadores, historial; clics y formularios; exporta a PDF/Word/Excel/PPT; Nano offline"
   },
   "extCommandOpen": {
     "message": "Abrir el panel de comandos de IA"
