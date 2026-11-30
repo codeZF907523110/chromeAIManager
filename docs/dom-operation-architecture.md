@@ -1,6 +1,14 @@
 # DOM 操作架构设计文档（Playwright MCP 方案）
 
 > **重要说明**：本文档是架构设计方案，指导项目从旧命令体系向 Playwright MCP 风格的重构。已识别出当前代码的多个关键缺陷，本文档提供完整修复方案。
+> 修订（2026-11-24）：新增 `browser_list_images` / `browser_evaluate` 两个观察/查询工具，
+> 快照 img/a 行新增 `[src="…"]`/`[href="…"]` 资源地址——详见 docs/image-download-capability.md。
+> 修订 2（2026-11-24）：P0+P1 能力补齐——`browser_scroll`（真滚动 + 操作后快照）、
+> `browser_wait_for`（空壳 → 真轮询，text/textGone/ref）、`browser_press_key`（改派发到
+> 焦点元素 + keydown/keyup + keyCode）、跨域 iframe 感知（all_frames + webNavigation 帧枚举 +
+> `f<N>:eN` 帧前缀 ref 路由）、原生对话框拦截（MAIN world document_start 守卫）、
+> `browser_console_messages` / `browser_network_requests` 观测落地——
+> 详见 docs/browser-capability-p0p1.md（方案）与 docs/browser-capability-audit.md（审计）。
 
 ---
 
@@ -94,29 +102,33 @@
 
 | 工具名                     | 参数                                                 | 说明                         |
 | -------------------------- | ---------------------------------------------------- | ---------------------------- |
-| `browser_snapshot`         | `{ maxElements?: number, includeIframes?: boolean }` | 获取 Accessibility Tree 快照 |
+| `browser_snapshot`         | `{ maxElements?: number, includeIframes?: boolean }` | 获取 Accessibility Tree 快照（img/a 行带 src/href 资源地址；跨域 iframe 聚合为 `--- iframe [ref=fN]` 段，帧内 ref 带 `fN:` 前缀；响应附带 recentDialogs） |
+| `browser_list_images`      | `{ query?: string }`                                 | 盘点页面图片资源（img + CSS 背景图，含隐藏），供下载 |
+| `browser_evaluate`         | `{ script: string }`                                 | 页面只读执行 JS 表达式查任意信息（黑名单约束） |
 | `browser_take_screenshot`  | `{ path?: string, fullPage?: boolean }`              | 截图（可选）                 |
-| `browser_console_messages` | `{ limit?: number }`                                 | 获取控制台日志               |
-| `browser_network_requests` | `{}`                                                 | 获取网络请求                 |
+| `browser_console_messages` | `{ level?: 'all'\|'info'\|'warn'\|'error' }`         | 读取页面 console 日志与未捕获错误（MAIN world 钩子旁路记录，只读） |
+| `browser_network_requests` | `{ filter?: string, includeStatic?: boolean }`       | 网络请求只读盘点（performance resource timing：URL/类型/耗时/大小/状态码；无请求头/响应体） |
 
 #### 交互类 (Interaction)
 
 | 工具名                              | 参数                                              | 说明          |
 | ----------------------------------- | ------------------------------------------------- | ------------- |
 | `browser_click`                     | `{ ref: string }`                                 | 点击元素      |
-| `browser_type`                      | `{ ref: string, text: string, submit?: boolean }` | 输入文本      |
+| `browser_type`                      | `{ ref: string, text: string, submit?: boolean }` | 输入文本（密码输入框拒绝：PASSWORD_INPUT_FORBIDDEN，移交用户填写） |
 | `browser_select_option`             | `{ ref: string, value: string }`                  | 选择下拉选项  |
-| `browser_hover`                     | `{ ref: string }`                                 | 悬停元素      |
-| `browser_drag`                      | `{ from: string, to: string }`                    | 拖拽元素      |
-| `browser_press_key`                 | `{ key: string }`                                 | 按键          |
+| `browser_hover`                     | `{ ref: string }`                                 | 悬停元素（派发 mouseover/mouseenter/mousemove；CSS :hover 不生效） |
+| `browser_scroll`                    | `{ direction: 'down'\|'up'\|'top'\|'bottom', amount?: number }` | 主文档滚动（window.scrollBy 触发懒加载，操作后自动附新快照，返回 atBottom/atTop 边界标记） |
+| `browser_press_key`                 | `{ key: string }`                                 | 按键（派发到焦点元素，keydown+keyup+keyCode；不触发原生默认行为） |
 | `browser_check` / `browser_uncheck` | `{ ref: string }`                                 | 勾选/取消勾选 |
-| `browser_fill_form`                 | `{ fields: Array<{ ref, value }> }`               | 批量填写表单  |
+| `browser_fill_form`                 | `{ fields: Array<{ ref, value }> }`               | 批量填写表单（fields 须同一帧内；密码字段同样拒绝） |
+
+> 未实现（记入审计 P2/P3，后置）：`browser_drag`（合成拖拽序列不可靠）、`browser_file_upload`（可做 DataTransfer+base64 受限版）、`browser_handle_dialog`（v1 由 dialog-guard 自动关闭并记录替代）。
 
 #### 等待类 (Waiting)
 
 | 工具名             | 参数                                                | 说明         |
 | ------------------ | --------------------------------------------------- | ------------ |
-| `browser_wait_for` | `{ text?: string, ref?: string, timeout?: number }` | 等待条件满足 |
+| `browser_wait_for` | `{ text?: string, textGone?: string, ref?: string, timeout?: number }` | 真实轮询等待（250ms 间隔读渲染文本/元素可见性，超时如实返回 WAIT_TIMEOUT） |
 
 #### 标签页类 (Tabs) - 复用旧体系
 
@@ -953,8 +965,13 @@ export enum DOMErrorType {
 
   // 工具相关
   UNKNOWN_TOOL = 'UNKNOWN_TOOL',
+
+  // 安全防护（对标 nanobrowser「敏感输入移交用户」，docs/browser-capability-audit.md §5.5 A2）
+  PASSWORD_INPUT_FORBIDDEN = 'PASSWORD_INPUT_FORBIDDEN',
 }
 ```
+
+> **密码框防护**：`executeType` 在元素类型校验后检查 `HTMLInputElement.type === 'password'`，命中即拒绝（`PASSWORD_INPUT_FORBIDDEN` + 建议 `USER_HANDOFF`）。`executeFillForm` 逐字段复用 `executeType`，单点防护同时覆盖 `browser_type` 与 `browser_fill_form`；跨域帧路由的帧内执行走各帧自己的 `executeType`，防护天然分帧生效。此错误不可自愈，正确处置是告知用户由其本人填写。
 
 ### 9.2 自愈策略
 
@@ -967,6 +984,7 @@ export enum DOMErrorType {
 | `TIMEOUT`                     | 延长等待时间后重试         |
 | `ELEMENT_NOT_VISIBLE`         | 尝试滚动到元素位置后重试   |
 | `UNKNOWN_TOOL`                | 返回可用工具列表给 AI      |
+| `PASSWORD_INPUT_FORBIDDEN`    | 不重试、不自愈——告知用户由其本人填写（敏感凭据，AI 不代填） |
 
 ---
 

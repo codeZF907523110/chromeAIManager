@@ -179,7 +179,6 @@
     "reasonNoApiKey": "Für das aktuelle Modell ist kein API-Schlüssel konfiguriert — bitte in den Einstellungen ergänzen\n\nEmpfohlen: [DeepSeek](https://platform.deepseek.com) (sehr günstiger Schlüssel); OpenAI / Ollama funktionieren auch",
     "reasonGeneric": "Der KI-Dienst ist vorübergehend nicht verfügbar, bitte prüfe die Modelleinstellungen",
     "unknownSlash": "Diesen Befehl kenne ich nicht. Mit /help siehst du, was es gibt",
-    "clearChatDone": "Chatverlauf gelöscht! Sag jederzeit Bescheid, wenn du etwas Neues brauchst ✨",
     "resetDone": "Der gesamte Kontext ist gelöscht — wir können frisch starten~",
     "noGroups": "Aktuell gibt es keine Tab-Gruppen",
     "invalidTimeRange": "Dieser Zeitraum ist ungültig. Nutze today / yesterday / week / month / all, z. B. /clear-history week",
@@ -204,7 +203,10 @@
     "noTabsToGroup": "Keine Tabs zum Gruppieren",
     "tooFewTabs": "weniger als 2 gültige Tabs",
     "currentCriteria": "aktuelle Kriterien",
-    "groupMoveFailed": "Verschieben der Gruppe fehlgeschlagen: {list}"
+    "groupMoveFailed": "Verschieben der Gruppe fehlgeschlagen: {list}",
+    "exportPdfDone": "PDF erstellt und gespeichert: *{filename}* ({size}). Hinweis: Bildbasiertes PDF, Text nicht markierbar",
+    "exportFileDone": "{format} erstellt und gespeichert: *{filename}* ({size})",
+    "exportFailed": "{format} konnte nicht erstellt werden: {reason}"
   },
   "warn": {
     "persistFailed": "⚠ Speichern der vorherigen Nachricht fehlgeschlagen: {msg}",
@@ -339,7 +341,8 @@
       "keyup": "Taste losgelassen"
     },
     "groupMoved": "Gruppe „{title}“ verschoben",
-    "tabsMovedToWindow": "{count} Tabs in Fenster {windowId} verschoben"
+    "tabsMovedToWindow": "{count} Tabs in Fenster {windowId} verschoben",
+    "exportSaved": "{format} exportiert: *{filename}*"
   },
   "slash": {
     "header": "Verfügbare Befehle:",
@@ -676,7 +679,18 @@
     "historyAllCleared": "Gesamter Browserverlauf gelöscht",
     "chromeApiFailed": "API-Aufruf {api} fehlgeschlagen: {msg}",
     "reloadPageHint": "Lade die Seite neu und versuche es erneut",
-    "switchTabHint": "Wechsle zu einer normalen Webseite und versuche es erneut"
+    "switchTabHint": "Wechsle zu einer normalen Webseite und versuche es erneut",
+    "exportExcelInvalid": "Ungültige Tabellendaten: sheets muss ein Array [{name, rows}] sein, max. 5 Tabellen, ≤500 Zeilen × 30 Spalten pro Tabelle, Zellen nur Text/Zahl, insgesamt ≤20000 Zellen, je ≤500 Zeichen",
+    "exportWordInvalid": "Ungültiger Dokumentinhalt: markdown muss eine nicht-leere Zeichenkette sein (Überschriften/Listen/Tabellen unterstützt), ≤15000 Zeichen",
+    "exportPptInvalid": "Ungültige Gliederung: slides muss ein Array [{title, bullets?, notes?}] sein, max. 20 Folien, ≤12 Punkte pro Folie, je ≤200 Zeichen",
+    "exportTableExtracted": "Tabelle direkt von der Seite extrahiert: {rows} Zeilen × {cols} Spalten (Kopfzeilen: {headers})",
+    "exportTableTruncated": ", Daten überschreiten {max} Zeilen, nur die ersten {max} Zeilen übernommen",
+    "evaluateReadonly": "Skript trifft die Nur-Lesen-Sperrlistenregel {rule}: browser_evaluate liest nur Seiteninformationen; Netzwerkanfragen, Speicherzugriffe, Navigation und Zugangsdaten sind verboten",
+    "evaluateDebuggerFailed": "CDP-Debug-Kanalauswertung fehlgeschlagen: {reason} (die Seite könnte von einem anderen Debugger/DevTools belegt sein)",
+    "evaluateFallbackSuggestion": "evaluate nicht erneut ausführen; stattdessen browser_snapshot / browser_find nutzen",
+    "evaluateDebuggerFallback": "Die CSP dieser Seite ist restriktiv; die Auswertung wurde automatisch über den Browser-Debug-Kanal ausgeführt (die Debug-Leiste erschien kurz und schloss sich sofort)",
+    "navigateFailed": "Navigation fehlgeschlagen: {reason}",
+    "navigateUrlRequired": "Navigations-URL-Parameter fehlt"
   },
   "empty": {
     "title": "Hallo, ich bin StarCat",

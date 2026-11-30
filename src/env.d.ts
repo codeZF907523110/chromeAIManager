@@ -50,7 +50,7 @@ declare global {
     }
     tabs: {
       query(query: any): Promise<any[]>
-      sendMessage(tabId: number, message: any): Promise<any>
+      sendMessage(tabId: number, message: any, options?: { frameId?: number }): Promise<any>
       get(tabId: number): Promise<any>
       update(tabId: number, updateInfo: any): Promise<any>
       create(createProps: any): Promise<any>
@@ -61,6 +61,9 @@ declare global {
       captureVisibleTab(windowId: number, options?: any): Promise<string>
       getZoom(tabId: number): Promise<number>
       setZoom(tabId: number, zoomFactor: number): Promise<void>
+      // 导航类工具的 SW 直操通道（不经 content script，docs/perception-data-read.md §12）
+      reload(tabId: number, reloadProperties?: { bypassCache?: boolean }): Promise<void>
+      goBack(tabId: number): Promise<void>
       onUpdated: {
         addListener(
           callback: (
@@ -141,13 +144,20 @@ declare global {
     }
     scripting: {
       executeScript(options: {
-        target: { tabId: number }
+        // frameIds：定向注入指定帧（跨域 iframe 帧路由，docs/browser-capability-p0p1.md §4.3）
+        target: { tabId: number; frameIds?: number[] }
         files?: string[]
         func?: (...args: any[]) => void
         args?: any[]
       }): Promise<any[]>
       insertCSS(options: { target: { tabId: number }; css: string }): Promise<void>
       removeCSS(options: { target: { tabId: number }; css: string }): Promise<void>
+    }
+    webNavigation: {
+      // 枚举标签页全部帧（含跨域 iframe），跨域帧聚合采集与 ref 帧路由依赖
+      getAllFrames(details: {
+        tabId: number
+      }): Promise<Array<{ frameId: number; parentFrameId: number; url: string }> | null>
     }
     management: {
       getAll(): Promise<any[]>
@@ -166,6 +176,17 @@ declare global {
       hide(downloadId: number): void
       onCreated: { addListener(callback: (download: any) => void): void }
       onChanged: { addListener(callback: (downloadDelta: any) => void): void }
+    }
+    debugger: {
+      // CDP 调试通道：browser_evaluate 在严格 CSP 页的降级求值
+      //（attach → Runtime.evaluate → detach 闪现链路，docs/perception-data-read.md §5）
+      attach(target: { tabId?: number }, requiredVersion: string): Promise<void>
+      detach(target: { tabId?: number }): Promise<void>
+      sendCommand(
+        target: { tabId?: number },
+        method: string,
+        params?: Record<string, unknown>
+      ): Promise<Record<string, unknown> | null>
     }
     contextMenus: {
       create(createProperties: any): Promise<number>

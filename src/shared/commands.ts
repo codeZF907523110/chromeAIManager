@@ -489,6 +489,101 @@ export const COMMANDS: Command[] = [
     swIntent: 'downloads_open',
   },
 
+  // ==================== EXPORT（4）====================
+  // 页面导出：PDF 走截图链路（图片型 PDF），Office 三件套由 AI 整理内容后客户端生成
+  // （docs/page-export-pdf-office.md）。四者均为 clientExec 命令：SW 校验/采集，
+  // side panel 动态加载转换库生成文件并经 chrome.downloads 落盘。不可入 batch。
+  {
+    intent: 'export_pdf',
+    description:
+      '把当前页面保存为 PDF 文件。mode: visible(可视区域,默认) | full(整页拼接,最多12屏,超出截断) | area(进入框选模式让用户拖拽选区)。生成的是图片型 PDF（文字不可选中）',
+    dangerous: false,
+    slots: {
+      mode: {
+        type: 'string',
+        optional: true,
+        description: 'visible | full | area，默认 visible',
+      },
+      filename: {
+        type: 'string',
+        optional: true,
+        description: '保存文件名（不含路径与扩展名，自动加 .pdf）',
+      },
+    },
+    swIntent: 'export_pdf',
+  },
+  {
+    intent: 'export_excel',
+    description:
+      '把表格数据生成 Excel(.xlsx) 并下载。**页面已有规整表格（列表页/字段表）时用 source 直取**：数据从页面 DOM 直接进文件，保真且不占对话上下文，适合大表格；需要筛选/重组的小规模数据才用 sheets 生成（每表首行为表头；最多 5 表、每表 ≤500 行 × 30 列）。两者二选一，source 优先',
+    dangerous: false,
+    slots: {
+      source: {
+        type: 'object',
+        optional: true,
+        description:
+          '页面表格直取：{"table": 0}。table 为候选序号（可省略，默认 0 = 页面上数据最多的表格）；失败时错误摘要会列出其它候选序号可换号重取',
+      },
+      sheets: {
+        type: 'array',
+        optional: true,
+        description:
+          '工作表数组 [{name: "工作表名", rows: [["表头1","表头2"],["值",123]]}]，rows 是二维数组，数字直接写数字不要加引号',
+      },
+      filename: {
+        type: 'string',
+        optional: true,
+        description: '保存文件名（不含路径与扩展名，自动加 .xlsx）',
+      },
+    },
+    swIntent: 'export_excel',
+  },
+  {
+    intent: 'export_word',
+    description:
+      '把整理好的文档内容生成 Word(.docx) 并下载。markdown 支持标题/段落/列表/表格/加粗/斜体等子集，≤15000 字符',
+    dangerous: false,
+    slots: {
+      markdown: {
+        type: 'string',
+        description: '文档正文（markdown：# 标题、段落、- 列表、表格、**加粗**）',
+      },
+      title: { type: 'string', optional: true, description: '文档标题（显示在正文首行）' },
+      filename: {
+        type: 'string',
+        optional: true,
+        description: '保存文件名（不含路径与扩展名，自动加 .docx）',
+      },
+    },
+    swIntent: 'export_word',
+  },
+  {
+    intent: 'export_ppt',
+    description:
+      '把整理好的大纲生成 PPT(.pptx) 并下载。首张为标题封面，其后每页一个标题+要点列表；最多 20 页、每页 ≤12 条要点',
+    dangerous: false,
+    slots: {
+      title: { type: 'string', optional: true, description: '演示主题（封面标题）' },
+      template: {
+        type: 'string',
+        optional: true,
+        description:
+          '模板 id（classic/minimal/dark/warm/formal，缺省 classic；用户口头指定风格时映射）',
+      },
+      slides: {
+        type: 'array',
+        description:
+          '内容页数组 [{title: "页标题", bullets: ["要点1","要点2"], notes: "备注(可选)"}]',
+      },
+      filename: {
+        type: 'string',
+        optional: true,
+        description: '保存文件名（不含路径与扩展名，自动加 .pptx）',
+      },
+    },
+    swIntent: 'export_ppt',
+  },
+
   // ==================== PAGE THEME (3) ====================
   // 当前网页的深色/浅色（Filter 滤镜反色法，docs/page-theme.md）。
   // page_theme_dark / page_theme_light 是 /dark、/light 斜杠命令的映射条目，对 AI 隐藏
@@ -1120,6 +1215,78 @@ export const COMMANDS: Command[] = [
     swIntent: 'browser_find',
   },
   {
+    intent: 'browser_read_region',
+    description:
+      '按 ref 展开读取页面区域的结构化全文（含快照看不到的非交互文本，表格行合并为一行），读列表/卡片数据用它',
+    dangerous: false,
+    slots: {
+      ref: { type: 'string', description: '目标元素引用，如快照/find 结果里的 [ref=e12]' },
+      up: {
+        type: 'number',
+        optional: true,
+        description: '向上取 N 层祖先作为读取区域（0-6，默认 2，读 ref 所在的行/卡片）',
+      },
+    },
+    swIntent: 'browser_read_region',
+  },
+  {
+    intent: 'browser_list_images',
+    description:
+      '盘点页面全部图片资源（<img> 与 CSS 背景图，含隐藏图片），返回带绝对地址的清单供下载',
+    dangerous: false,
+    slots: {
+      query: {
+        type: 'string',
+        optional: true,
+        description: '按地址或 alt 关键词过滤，图片很多时用它缩小范围',
+      },
+    },
+    swIntent: 'browser_list_images',
+  },
+  {
+    intent: 'browser_evaluate',
+    description:
+      '在页面里只读执行一段 JS 表达式，返回 JSON 结果（读取专用工具查不到的属性/样式/meta 等）',
+    dangerous: false,
+    slots: {
+      script: {
+        type: 'string',
+        description:
+          '只读 JS 表达式，如 document.title 或 document.querySelector("meta[name=description]")?.content',
+      },
+    },
+    swIntent: 'browser_evaluate',
+  },
+  {
+    intent: 'browser_console_messages',
+    description:
+      '读取页面 console 日志与未捕获错误（只读诊断）。「页面为什么报错/不工作」类问题用它看页面真实输出',
+    dangerous: false,
+    slots: {
+      level: {
+        type: 'string',
+        optional: true,
+        description: '日志级别过滤 all | info | warn | error（高级别包含低级别），默认 all',
+      },
+    },
+    swIntent: 'browser_console_messages',
+  },
+  {
+    intent: 'browser_network_requests',
+    description:
+      '只读盘点页面网络请求（动态请求 xhr/fetch 优先；拿不到请求头/响应体，需要时如实告知用户）',
+    dangerous: false,
+    slots: {
+      filter: { type: 'string', optional: true, description: '按 URL 关键词过滤，如 /api/' },
+      includeStatic: {
+        type: 'boolean',
+        optional: true,
+        description: '是否包含图片/脚本等静态资源，默认 false',
+      },
+    },
+    swIntent: 'browser_network_requests',
+  },
+  {
     intent: 'browser_click',
     description: '点击页面元素，使用 [ref=eN] 引用',
     dangerous: false,
@@ -1159,8 +1326,20 @@ export const COMMANDS: Command[] = [
     swIntent: 'browser_hover',
   },
   {
+    intent: 'browser_scroll',
+    description:
+      '滚动页面（down/up/top/bottom），滚动后自动附带新快照。长页/无限流列表看不到目标内容时用它翻出懒加载内容',
+    dangerous: false,
+    slots: {
+      direction: { type: 'string', description: '滚动方向：down | up | top | bottom' },
+      amount: { type: 'number', optional: true, description: '滚动距离(px)，缺省约一屏' },
+    },
+    swIntent: 'browser_scroll',
+  },
+  {
     intent: 'browser_press_key',
-    description: '按键操作（如 Enter, Tab, Escape）',
+    description:
+      '向当前焦点元素派发按键（如 Enter, Tab, Escape）。注意：不触发原生默认行为——滚动用 browser_scroll、表单提交优先 browser_click 按钮',
     dangerous: false,
     slots: {
       key: { type: 'string', description: '按键名称，如 Enter, Tab, Escape' },
@@ -1196,12 +1375,14 @@ export const COMMANDS: Command[] = [
   },
   {
     intent: 'browser_wait_for',
-    description: '等待条件满足（文本出现或元素可见）',
+    description:
+      '真实等待条件满足：文本出现(text)/文本消失(textGone)/元素可见(ref)，超时返回失败。点击/提交后等加载、等弹层内容时用它',
     dangerous: false,
     slots: {
       text: { type: 'string', optional: true, description: '等待出现的文本' },
+      textGone: { type: 'string', optional: true, description: '等待消失的文本，如"加载中"' },
       ref: { type: 'string', optional: true, description: '等待出现的元素引用' },
-      timeout: { type: 'number', optional: true, description: '超时时间(ms)，默认5000' },
+      timeout: { type: 'number', optional: true, description: '超时时间(ms)，默认5000，最大30000' },
     },
     swIntent: 'browser_wait_for',
   },

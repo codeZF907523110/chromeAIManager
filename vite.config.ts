@@ -77,7 +77,7 @@ function chromeExtensionPlugin() {
           mkdirSync(resolve(localesDst, localeDir), { recursive: true })
           copyFileSync(
             resolve(src, 'messages.json'),
-            resolve(localesDst, localeDir, 'messages.json'),
+            resolve(localesDst, localeDir, 'messages.json')
           )
         })
       }
@@ -109,11 +109,17 @@ function chromeExtensionPlugin() {
         })
       }
 
-      console.log('[chrome-extension] 构建完成！扩展位于 dist/ 目录')
+      // 内容脚本由后续两趟构建追加（vite.content.config.ts / vite.dialog-guard.config.ts）
+      console.log('[chrome-extension] 主构建完成（内容脚本构建随后追加）')
     },
   }
 }
 
+// 主构建：面板 + SW（ESM 跨 chunk import 合法——SW 是 type: module、面板经 HTML 以
+// module script 加载）。
+// 内容脚本不在此构建：Chrome 按经典脚本注入 content script，不支持 ESM 静态 import，
+// 多入口共享模块会被拆 chunk 生成 import 语句导致注入即死（docs/perception-data-read.md
+// §13），故独立单入口 IIFE 构建，见 vite.content.config.ts / vite.dialog-guard.config.ts。
 export default defineConfig({
   plugins: [vue(), chromeExtensionPlugin()],
   resolve: {
@@ -138,13 +144,17 @@ export default defineConfig({
         sidepanel: resolve(__dirname, 'public/index.html'),
         // Service Worker 入口
         'service-worker': resolve(__dirname, 'src/service-worker/index.ts'),
-        // Content Script 入口
-        content: resolve(__dirname, 'src/content/index.ts'),
       },
       output: {
         entryFileNames: '[name].js',
         chunkFileNames: '[name].js',
         assetFileNames: '[name].[ext]',
+        // Chrome 扩展禁止以 "_" 开头的文件名（_locales/_metadata 为系统保留名）。
+        // exceljs 等 CJS 依赖引入了 Rollup/Vite 虚拟模块 chunk（\0 前缀 id：commonjs
+        // -dynamic-modules、vite-browser-external，默认清洗把 \0 换成 "_" 得到
+        // _/_ _ 开头文件名），这里先按默认方式替换 \0、再剥掉前导下划线，才能通过
+        // chrome://extensions 的加载校验；chunk 间 import 引用由 Rollup 自动重写。
+        sanitizeFileName: (name: string) => name.replace(/\0/g, '_').replace(/^_+/, ''),
       },
     },
   },

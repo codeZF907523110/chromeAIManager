@@ -38,8 +38,9 @@ function resolveTagName(component: Component): string {
 const META_MAX_KEY = 'maxMessages'
 /** meta store key：消息序号计数器（单调递增，保证同毫秒消息的稳定排序） */
 const META_SEQ_KEY = 'lastMessageSeq'
-/** 默认消息容量上限 */
-export const DEFAULT_MAX_MESSAGES = 100
+/** 默认消息容量上限：0 = 不限制（trimOldest 对 max<=0 直接返回；setMax 无调用方，
+ * 默认值即实际生效值。见 docs/conversation-context-continuity.md §8） */
+export const DEFAULT_MAX_MESSAGES = 0
 
 /** IndexedDB 连接由 ./db 统一管理，避免与 block-expanded-store 出现版本竞态 */
 export { openDB, promisifyRequest }
@@ -233,7 +234,11 @@ async function trimOldest(db: IDBDatabase, max: number): Promise<void> {
   const index = store.index('createdAt')
   const all = await promisifyRequest<PersistedMessage[]>(index.getAll())
   if (all.length <= max) return
-  const toDelete = all.slice(0, all.length - max)
+  let cut = all.length - max
+  // 按对话轮边界裁剪（§8.2）：把留存记录开头连续的非 user 消息（被删 user 的回复/
+  // 过程气泡）一并纳入删除——留存日志永远以 user 消息开头，不出现孤立回复
+  while (cut < all.length && all[cut].type !== 'user') cut++
+  const toDelete = all.slice(0, cut)
   for (const m of toDelete) {
     store.delete(m.id)
   }

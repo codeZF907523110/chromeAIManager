@@ -109,10 +109,15 @@ export const WAIT_STEP_TIMEOUT_MS = 30000
 /** batch 步骤的专用超时：SW 端 batchExecute 串行执行全部子调用且无内层超时，
  * 子调用可含慢命令（如 browser_wait_for），整体时长随子调用数量与类型浮动 */
 export const BATCH_STEP_TIMEOUT_MS = 60000
+/** export_pdf 步骤的专用超时：整页截图最多 12 屏 × ~780ms ≈ 9.4s（550ms 节流 + 渲染等待），
+ * 叠加 base64 解码 / jsPDF 封装 / 下载启动，通用步超时（10s）会误判 ACT_TIMEOUT
+ * （docs/page-export-pdf-office.md §3.1） */
+export const EXPORT_PDF_STEP_TIMEOUT_MS = 25000
+/** export_excel / export_word / export_ppt 步骤的专用超时：动态加载转换库
+ * （exceljs/docx/pptxgenjs 独立 chunk 首次加载）+ 文档生成 + 下载启动 */
+export const EXPORT_OFFICE_STEP_TIMEOUT_MS = 15000
 export const TOTAL_TASK_TIMEOUT_MS = 1000000
 export const MAX_CONSECUTIVE_FAILURES = 3
-/** 聊天记录默认容量上限（IndexedDB 写入时自动 trim） */
-export const DEFAULT_MAX_MESSAGES = 100
 /** 跨轮次对话历史回喂的最大消息条数（user/ai-chat 各算一条，docs/conversation-context-continuity.md） */
 export const HISTORY_MAX_MESSAGES = 20
 /** 跨轮次对话历史回喂的最大累计字符数（条数上限的兜底，防单条超长撑爆上下文） */

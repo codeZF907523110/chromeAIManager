@@ -61,14 +61,17 @@ export function repairJSON(raw: string): AIResponse {
   text = text.replace(/__Q24_PLACEHOLDER_(\d+)__/g, (_, idx) => {
     return protectedStrings[parseInt(idx)] ?? '""'
   })
-  // 4.3 修复 unquoted keys — 先保护字符串值内容，避免误匹配
+  // 4.3 修复 unquoted keys — 先保护字符串值内容，避免误匹配。
+  // 占位符用 %% 包裹（§15）：旧格式 __Q25_n__ 以 _ 开头，会被下方 unquoted-key
+  // 正则（标识符类含 _）当成未加引号的 key 再包一层引号，还原后所有 key 变成
+  // ""key""，截断恢复（repairTruncation）对被截断输出必然失败
   const protectedStringValues: string[] = []
   text = text.replace(/"([^"\\]*(?:\\.[^"\\]*)*)"/g, (match) => {
     protectedStringValues.push(match)
-    return `__Q25_PLACEHOLDER_${protectedStringValues.length - 1}__`
+    return `%%Q25_${protectedStringValues.length - 1}%%`
   })
   text = text.replace(/([{,]\s*)([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/g, '$1"$2":')
-  text = text.replace(/__Q25_PLACEHOLDER_(\d+)__/g, (_, idx) => {
+  text = text.replace(/%%Q25_(\d+)%%/g, (_, idx) => {
     return protectedStringValues[parseInt(idx)] ?? '""'
   })
 

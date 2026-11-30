@@ -179,7 +179,6 @@
     "reasonNoApiKey": "The current model has no API key configured — add one in Settings\n\nRecommended: [DeepSeek](https://platform.deepseek.com) (very cheap key); OpenAI / Ollama also work",
     "reasonGeneric": "AI service is temporarily unavailable, please check your model settings",
     "unknownSlash": "I didn't recognize that command. Try /help to see what's available",
-    "clearChatDone": "Chat history cleared! Tell me whenever you need something new ✨",
     "resetDone": "All context cleared — we can start fresh now~",
     "noGroups": "There are no tab groups right now",
     "invalidTimeRange": "That time range isn't valid. Use today / yesterday / week / month / all, e.g. /clear-history week",
@@ -204,7 +203,10 @@
     "noTabsToGroup": "No tabs to group",
     "tooFewTabs": "fewer than 2 valid tabs",
     "currentCriteria": "current criteria",
-    "groupMoveFailed": "Failed to move group: {list}"
+    "groupMoveFailed": "Failed to move group: {list}",
+    "exportPdfDone": "PDF generated and saved: *{filename}* ({size}). Note: image-based PDF, text is not selectable",
+    "exportFileDone": "{format} generated and saved: *{filename}* ({size})",
+    "exportFailed": "Failed to generate {format}: {reason}"
   },
   "warn": {
     "persistFailed": "⚠ Failed to save the previous message: {msg}",
@@ -339,7 +341,8 @@
       "keyup": "Key up"
     },
     "groupMoved": "Moved group \"{title}\"",
-    "tabsMovedToWindow": "Moved {count} tabs to window {windowId}"
+    "tabsMovedToWindow": "Moved {count} tabs to window {windowId}",
+    "exportSaved": "Exported {format}: *{filename}*"
   },
   "slash": {
     "header": "Available commands:",
@@ -676,7 +679,18 @@
     "historyAllCleared": "All browsing history cleared",
     "chromeApiFailed": "API {api} call failed: {msg}",
     "reloadPageHint": "Reload the page and retry",
-    "switchTabHint": "Switch to a normal web page and retry"
+    "switchTabHint": "Switch to a normal web page and retry",
+    "exportExcelInvalid": "Invalid sheet data: sheets must be an array [{name, rows}], max 5 sheets, ≤500 rows × 30 columns per sheet, cells accept text/number only, ≤20000 cells total, ≤500 chars each",
+    "exportWordInvalid": "Invalid document content: markdown must be a non-empty string (headings/lists/tables etc. supported), ≤15000 chars",
+    "exportPptInvalid": "Invalid outline: slides must be an array [{title, bullets?, notes?}], max 20 slides, ≤12 bullets per slide, ≤200 chars each",
+    "exportTableExtracted": "Extracted table directly from page: {rows} rows × {cols} cols (headers: {headers})",
+    "exportTableTruncated": ", data exceeds {max} rows, only first {max} rows taken",
+    "evaluateReadonly": "Script hit read-only blacklist rule {rule}: browser_evaluate only reads page info; network requests, storage writes, navigation and credential reads are forbidden",
+    "evaluateDebuggerFailed": "CDP debugger channel evaluation failed: {reason} (the page may be occupied by another debugger/DevTools)",
+    "evaluateFallbackSuggestion": "Do not retry evaluate; use browser_snapshot / browser_find to get page info instead",
+    "evaluateDebuggerFallback": "This page's CSP is restrictive; the evaluation was automatically executed via the browser debugger channel (the debug infobar flashed and closed immediately)",
+    "navigateFailed": "Navigation failed: {reason}",
+    "navigateUrlRequired": "Missing navigation url parameter"
   },
   "empty": {
     "title": "Hi, I'm StarCat",

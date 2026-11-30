@@ -179,7 +179,6 @@
     "reasonNoApiKey": "当前模型还没有配置 API Key，去设置里填一下就好啦\n\n推荐 [DeepSeek](https://platform.deepseek.com)（Key 极便宜），也可以用 OpenAI / Ollama",
     "reasonGeneric": "AI 服务暂时不可用，请检查设置里的模型配置",
     "unknownSlash": "没认出来这个命令呢，要不试试 /help 看看有哪些可用的？",
-    "clearChatDone": "聊天记录已经清空啦喵～有什么新需求随时告诉我 ✨",
     "resetDone": "已清除全部上下文，可以重新开始对话啦~",
     "noGroups": "当前没有任何标签分组呢",
     "invalidTimeRange": "时间范围不对哦，可用 today / yesterday / week / month / all，试试 /clear-history week",
@@ -204,7 +203,10 @@
     "noTabsToGroup": "没有需要分组的标签",
     "tooFewTabs": "有效 tab 数 < 2",
     "currentCriteria": "当前条件",
-    "groupMoveFailed": "移动分组失败：{list}"
+    "groupMoveFailed": "移动分组失败：{list}",
+    "exportPdfDone": "已生成并保存 PDF：*{filename}*（{size}）。注意：图片型 PDF，文字不可选中",
+    "exportFileDone": "已生成并保存 {format}：*{filename}*（{size}）",
+    "exportFailed": "生成 {format} 失败：{reason}"
   },
   "warn": {
     "persistFailed": "⚠ 上一条消息保存失败：{msg}",
@@ -339,7 +341,8 @@
       "keyup": "抬起"
     },
     "groupMoved": "已移动分组「{title}」",
-    "tabsMovedToWindow": "移动 {count} 个标签到窗口 {windowId}"
+    "tabsMovedToWindow": "移动 {count} 个标签到窗口 {windowId}",
+    "exportSaved": "已导出 {format}：*{filename}*"
   },
   "slash": {
     "header": "可用命令：",
@@ -676,7 +679,18 @@
     "historyAllCleared": "已清空全部浏览历史",
     "chromeApiFailed": "API {api} 调用失败：{msg}",
     "reloadPageHint": "刷新页面后重试",
-    "switchTabHint": "切换到普通网页后重试"
+    "switchTabHint": "切换到普通网页后重试",
+    "exportExcelInvalid": "表格数据不合法：sheets 须为数组 [{name, rows}]，最多 5 个工作表、每表 ≤500 行 × 30 列、单元格仅支持文本/数字、总单元格 ≤20000、单个 ≤500 字符",
+    "exportWordInvalid": "文档内容不合法：markdown 须为非空字符串（支持标题/段落/列表/表格等 markdown 语法），≤15000 字符",
+    "exportPptInvalid": "演示大纲不合法：slides 须为数组 [{title, bullets?, notes?}]，最多 20 页、每页 ≤12 条要点、每条 ≤200 字符",
+    "exportTableExtracted": "已从页面直取表格：{rows} 行 × {cols} 列（表头：{headers}）",
+    "exportTableTruncated": "，数据超出 {max} 行，仅取前 {max} 行",
+    "evaluateReadonly": "脚本命中只读黑名单规则 {rule}：browser_evaluate 仅允许读取页面信息，禁止联网、写存储、导航或读取凭据",
+    "evaluateDebuggerFailed": "CDP 调试通道求值失败：{reason}（页面可能被其它调试器/DevTools 占用）",
+    "evaluateFallbackSuggestion": "不要重试 evaluate；改用 browser_snapshot / browser_find 获取页面信息",
+    "evaluateDebuggerFallback": "页面 CSP 受限，本次求值已自动通过浏览器调试通道降级执行（调试提示条已闪现并立即关闭）",
+    "navigateFailed": "导航失败：{reason}",
+    "navigateUrlRequired": "缺少导航地址 url 参数"
   },
   "empty": {
     "title": "你好，我是星猫",

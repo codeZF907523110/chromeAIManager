@@ -1,5 +1,8 @@
 # /clear-chat 清空失效与零反馈修复方案
 
+> 修订（2026-11-23）：交互改为「全清零反馈」——连同命令消息一起删、无回复、
+> 直接回到空记录状态；数据层 barrier 机制不变。见文末修订节。
+
 ## 现象
 
 发送 `/clear-chat` 后聊天区什么都不显示（连 `/clear-chat` 这条 user 消息也消失了）；
@@ -42,7 +45,7 @@ if (resolvedIntent === 'clear_chat') {
 ```
 
 用户视角：输入命令 → 聊天区瞬间全空、无任何回应，与"必须做到有 user 也有 ai-chat"
-的反馈约定（见 docs/message-ordering-and-stop-feedback.md 问题 2）相悖。
+的反馈约定相悖。
 
 ## 业界方案
 
@@ -79,3 +82,28 @@ if (resolvedIntent === 'clear_chat') {
 2. 手动：发送 `/clear-chat` → 聊天区只剩 user 消息 + AI 反馈 → 重启扩展 →
    仍只有这两条，旧消息不复活；
 3. 手动：删除单条消息后立即重启扩展 → 被删消息不复活。
+
+## 修订（2026-11-23）：/clear-chat 改为全清零反馈
+
+用户反馈：输入 `/clear-chat` 后仍看到命令本身 + 「已经清空啦」回复，与「清空」
+语义不符。新要求：**包括命令这条消息在内全部删除、没有任何回复、直接回到
+空记录状态**（渲染空态引导页，见 docs/empty-state-guide.md）。
+
+| # | 位置                        | 改动                                                                                    |
+|---|-----------------------------|-----------------------------------------------------------------------------------------|
+| 1 | `useAIEngine.ts`            | clear_chat 分支去掉「保留 user 消息 + AI 反馈」逻辑（原方案 #3 的交互部分回退），仅 `await clearMessages()` 后 return |
+| 2 | `src/locales/*.json` ×4     | 删除不再使用的 `engine.clearChatDone`                                                     |
+
+- 数据安全不变：`clearMessages` 的 barrier 先等 `/clear-chat` 这条在途落盘落定
+  再清库 → put 先落地、随即被清掉，内存同步清空 → 重启不复活（原方案 #1/#2
+  的 barrier 机制保留，这是本命令不复活的关键）。
+- 反馈约定的显式例外：本命令是用户明确要求的「静默清空」，不受
+  message-ordering-and-stop-feedback.md 中「user + ai-chat 反馈」约定约束
+  （破坏性操作以用户的直接指令为准）；错误路径仍有反馈——清库失败时
+  clearMessages 自带 system 警告，命令消息保留可重试。
+- 空记录状态即 docs/empty-state-guide.md 的引导页（`messages.length === 0`）。
+
+修订验证：
+1. type-check / eslint / prettier / check-i18n / build 全绿；
+2. 发送 `/clear-chat` → 聊天区立即变为空态引导页，无命令残留、无回复；
+3. 重启扩展 → 仍为空，无复活。

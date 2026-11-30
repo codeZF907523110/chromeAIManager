@@ -179,7 +179,6 @@
     "reasonNoApiKey": "El modelo actual no tiene clave API configurada — añádela en Ajustes\n\nRecomendado: [DeepSeek](https://platform.deepseek.com) (clave muy barata); también sirven OpenAI / Ollama",
     "reasonGeneric": "El servicio de IA no está disponible temporalmente, revisa la configuración del modelo",
     "unknownSlash": "No reconocí ese comando. Prueba /help para ver los disponibles",
-    "clearChatDone": "¡Historial de chat borrado! Avísame cuando necesites algo nuevo ✨",
     "resetDone": "Todo el contexto se borró: podemos empezar de cero~",
     "noGroups": "Ahora mismo no hay grupos de pestañas",
     "invalidTimeRange": "Ese rango de tiempo no es válido. Usa today / yesterday / week / month / all, p. ej. /clear-history week",
@@ -204,7 +203,10 @@
     "noTabsToGroup": "No hay pestañas para agrupar",
     "tooFewTabs": "menos de 2 pestañas válidas",
     "currentCriteria": "criterios actuales",
-    "groupMoveFailed": "Error al mover el grupo: {list}"
+    "groupMoveFailed": "Error al mover el grupo: {list}",
+    "exportPdfDone": "PDF generado y guardado: *{filename}* ({size}). Nota: PDF basado en imágenes, el texto no es seleccionable",
+    "exportFileDone": "{format} generado y guardado: *{filename}* ({size})",
+    "exportFailed": "Error al generar {format}: {reason}"
   },
   "warn": {
     "persistFailed": "⚠ No se pudo guardar el mensaje anterior: {msg}",
@@ -339,7 +341,8 @@
       "keyup": "Tecla soltada"
     },
     "groupMoved": "Se movió el grupo \"{title}\"",
-    "tabsMovedToWindow": "Se movieron {count} pestañas a la ventana {windowId}"
+    "tabsMovedToWindow": "Se movieron {count} pestañas a la ventana {windowId}",
+    "exportSaved": "{format} exportado: *{filename}*"
   },
   "slash": {
     "header": "Comandos disponibles:",
@@ -676,7 +679,18 @@
     "historyAllCleared": "Se borró todo el historial de navegación",
     "chromeApiFailed": "La llamada a la API {api} falló: {msg}",
     "reloadPageHint": "Recarga la página y reintenta",
-    "switchTabHint": "Cambia a una página web normal y reintenta"
+    "switchTabHint": "Cambia a una página web normal y reintenta",
+    "exportExcelInvalid": "Datos de hoja no válidos: sheets debe ser un array [{name, rows}], máx. 5 hojas, ≤500 filas × 30 columnas por hoja, celdas solo texto/número, ≤20000 celdas en total, ≤500 caracteres cada una",
+    "exportWordInvalid": "Contenido del documento no válido: markdown debe ser una cadena no vacía (admite encabezados/listas/tablas), ≤15000 caracteres",
+    "exportPptInvalid": "Esquema no válido: slides debe ser un array [{title, bullets?, notes?}], máx. 20 diapositivas, ≤12 puntos por diapositiva, ≤200 caracteres cada uno",
+    "exportTableExtracted": "Tabla extraída directamente de la página: {rows} filas × {cols} cols (encabezados: {headers})",
+    "exportTableTruncated": ", los datos superan {max} filas, solo se tomaron las primeras {max}",
+    "evaluateReadonly": "El script alcanzó la regla de lista negra de solo lectura {rule}: browser_evaluate solo lee información de la página; peticiones de red, escrituras de almacenamiento, navegación y lectura de credenciales están prohibidas",
+    "evaluateDebuggerFailed": "Falló la evaluación por el canal de depuración CDP: {reason} (la página puede estar ocupada por otro depurador/DevTools)",
+    "evaluateFallbackSuggestion": "No reintentes evaluate; usa browser_snapshot / browser_find para obtener la información de la página",
+    "evaluateDebuggerFallback": "El CSP de esta página es restrictivo; la evaluación se ejecutó automáticamente por el canal de depuración del navegador (la barra de depuración apareció brevemente y se cerró de inmediato)",
+    "navigateFailed": "Navegación fallida: {reason}",
+    "navigateUrlRequired": "Falta el parámetro de URL de navegación"
   },
   "empty": {
     "title": "Hola, soy StarCat",

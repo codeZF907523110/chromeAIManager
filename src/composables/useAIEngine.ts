@@ -23,6 +23,8 @@ import {
   RECORDING_STEP_TIMEOUT_MS,
   WAIT_STEP_TIMEOUT_MS,
   BATCH_STEP_TIMEOUT_MS,
+  EXPORT_PDF_STEP_TIMEOUT_MS,
+  EXPORT_OFFICE_STEP_TIMEOUT_MS,
   TOTAL_TASK_TIMEOUT_MS,
   MAX_CONSECUTIVE_FAILURES,
   HISTORY_MAX_MESSAGES,
@@ -46,6 +48,16 @@ import { buildMarkdownBody } from '../shared/block-renderers'
 import { useSettings } from './useSettings'
 import { createRecordingExecutor } from '../recording/executor'
 import { i18n } from '../locales'
+// 导出公共工具（无重依赖，可静态引入）；四个转换库（jspdf/exceljs/docx/pptxgenjs）
+// 在 runExportClient 内动态 import，按需 chunk，主包零增长
+import {
+  downloadBlob,
+  defaultExportName,
+  sanitizeExportFilename,
+  formatBytes,
+} from '../exporters/common'
+import type { ExportSheet } from '../exporters/exportExcel'
+import type { ExportSlide } from '../exporters/exportPpt'
 
 /**
  * 特殊命令的单步超时覆盖表（默认 STEP_TIMEOUT_MS）。
@@ -58,7 +70,46 @@ const STEP_TIMEOUT_OVERRIDES: Record<string, number> = {
   record_screen: RECORDING_STEP_TIMEOUT_MS,
   browser_wait_for: WAIT_STEP_TIMEOUT_MS,
   batch: BATCH_STEP_TIMEOUT_MS,
+  // 导出命令：PDF 含整页截图（12 屏节流拼接），Office 三件套含转换库首载
+  export_pdf: EXPORT_PDF_STEP_TIMEOUT_MS,
+  export_excel: EXPORT_OFFICE_STEP_TIMEOUT_MS,
+  export_word: EXPORT_OFFICE_STEP_TIMEOUT_MS,
+  export_ppt: EXPORT_OFFICE_STEP_TIMEOUT_MS,
 }
+
+/**
+ * 重复调用兜底（docs/agent-smarts-hardening.md §10）的排除清单：
+ * 这些工具"同参数重复执行"是正常用法或参数不编码页面状态，不触发防循环提醒。
+ * - browser_scroll：同方向连滚是主用法
+ * - browser_wait_for：条件轮询重试语义
+ * - browser_snapshot：参数不含页面状态，导航/翻页后重扫合法
+ * - browser_take_screenshot：重复拍摄无循环危害
+ */
+const DUP_CALL_GUARD_EXEMPT = new Set([
+  'browser_scroll',
+  'browser_wait_for',
+  'browser_snapshot',
+  'browser_take_screenshot',
+])
+
+/**
+ * 历史消息字符预算（只计非 system 消息）：超过才触发压缩（docs/agent-smarts-hardening.md §11）。
+ * 旧实现"消息数 >15 即保最近 10 条"会在 5-6 步后把模型收集在历史里的数据行删掉
+ * （分页收集→导出类任务死循环的引擎级根因）——正常任务（如 2 页 52 条全程 ≈ 40K）
+ * 现在全程不压缩；快照膨胀由 foldStaleSnapshots 单独治理（至多一份 nodesText），
+ * 单条工具结果 ≤8KB 有界，80K 预算 ≈ 主流 128K 上下文内安全上限。
+ */
+const HISTORY_CHAR_BUDGET = 80000
+
+/**
+ * 工具步的输出 token 上限（docs/agent-smarts-hardening.md §12）：普通步 4096 不变，
+ * 工具步提到 16384——export_excel 的 sheets 模式要求模型把已收集的数据行重新输出
+ * 在 action JSON 里，4096 贴着 52 行量级的上限（模型因怕截断宁可绕路也不导出）。
+ * maxTokens 是请求上限不是下限，短 action 照旧自然停止，提额零成本。
+ * 旧端点（max_tokens 上限 ≤4096）报错时由 agentLoop 的降级重试兜底。
+ * 与 prompts.ts export_excel 描述里告知模型的"16K token"一致，改值需两处同步。
+ */
+const TOOL_STEP_MAX_TOKENS = 16384
 
 /**
  * AI 不可用原因码 → i18n 词条 key 映射。
@@ -196,32 +247,49 @@ export function useAIEngine() {
   let abortController: AbortController | null = null
 
   /**
-   * 折叠历史消息里的整页 dump（快照 nodesText / 页面扫描结果），只保留最新一份。
+   * 折叠历史消息里的整页 dump，每类只保留最新一份：
+   * ① user 角色的快照 nodesText / 页面扫描结果；② system 角色的 [自动验证] 页面状态（§13）。
    *
    * 背景：browser_* 操作类工具每步返回操作后快照（nodesText 数百行），scan 返回整页
-   * 元素列表；push 进 messages 后若不裁剪，第 N 步要把前 N-1 步的全部快照重发一遍，
-   * 服务端 prefill 随步数叠加 → "思考中"越来越久。业界做法（Playwright MCP /
-   * browser-use）：对话里只保留最新页面状态，旧快照用占位符替代——旧 ref 随
-   * snapshotCache 刷新本已失效，留着只有 prefill 成本、没有信息价值。
+   * 元素列表，每步成功后引擎还会追加 [自动验证] 整页状态（system 角色）；push 进
+   * messages 后若不裁剪，第 N 步要把前 N-1 步的全部快照重发一遍，服务端 prefill 随
+   * 步数叠加 → "思考中"越来越久。业界做法（Playwright MCP / browser-use）：对话里
+   * 只保留最新页面状态，旧快照用占位符替代——旧 ref 随 snapshotCache 刷新本已失效，
+   * 留着只有 prefill 成本、没有信息价值。
    *
    * @param messages agent loop 的对话消息数组（就地修改）
    */
   function foldStaleSnapshots(messages: ChatMessage[]): void {
-    let keptLatest = false
+    // 两类整页 dump 各自"只保留最新一份"：user 角色的扫描/快照结果，与 system 角色
+    // 的 [自动验证] 页面状态（§13：后者此前折叠不到，每步 3-15K 字符随请求线性累积）
+    let keptLatestDump = false
+    let keptLatestVerify = false
     for (let i = messages.length - 1; i >= 0; i--) {
       const m = messages[i]
-      if (m.role !== 'user') continue
-      const isDump = m.content.includes('"nodesText"') || m.content.startsWith('页面扫描结果(')
-      if (!isDump) continue
-      if (!keptLatest) {
-        keptLatest = true // 从尾部数第一个命中 = 最新，保留
-        continue
-      }
-      const toolMatch = m.content.match(/^执行结果\(([^)]+)\):/)
-      const what = toolMatch ? `工具 ${toolMatch[1]} 的页面快照` : '页面扫描结果'
-      messages[i] = {
-        ...m,
-        content: `[历史快照已折叠] ${what}已被更新的快照取代，仅保留最新一份以控制上下文长度；页面当前状态以最新快照为准。`,
+      if (m.role === 'user') {
+        const isDump = m.content.includes('"nodesText"') || m.content.startsWith('页面扫描结果(')
+        if (!isDump) continue
+        if (!keptLatestDump) {
+          keptLatestDump = true // 从尾部数第一个命中 = 最新，保留
+          continue
+        }
+        const toolMatch = m.content.match(/^执行结果\(([^)]+)\):/)
+        const what = toolMatch ? `工具 ${toolMatch[1]} 的页面快照` : '页面扫描结果'
+        messages[i] = {
+          ...m,
+          content: `[历史快照已折叠] ${what}已被更新的快照取代，仅保留最新一份以控制上下文长度；页面当前状态以最新快照为准。`,
+        }
+      } else if (m.role === 'system' && m.content.startsWith('[自动验证] 操作后页面状态(')) {
+        // 前缀精确匹配：system prompt 与 dup guard 等其它 system 提示均无此前缀，不会误折
+        if (!keptLatestVerify) {
+          keptLatestVerify = true
+          continue
+        }
+        messages[i] = {
+          ...m,
+          content:
+            '[历史快照已折叠] 该步操作后的页面状态已被更新的自动验证快照取代，仅保留最新一份以控制上下文长度。',
+        }
       }
     }
   }
@@ -323,6 +391,15 @@ export function useAIEngine() {
     let stepCount = 0
     let consecutiveErrors = 0
     let jsonRetryCount = 0
+    // §12：端点不支持工具步输出提额（TOOL_STEP_MAX_TOKENS）报 max_tokens 错后置真，
+    // 本任务后续步直接用 4096（任务级，随 loop 销毁）
+    let maxTokensDegraded = false
+    // 同参调用记录（任务级，随 loop 销毁）：key = 工具名 + 参数 JSON → 首次步数/成功次数/是否已提醒。
+    // 模型拿同参数重新收集已拿过的数据（分页导出循环的病灶）时据此注入提醒，见 §10
+    const dupCallLog = new Map<
+      string,
+      { firstStep: number; successCount: number; reminded: boolean }
+    >()
 
     addMessage('system', t('engine.thinking', { step: stepCount + 1, total: MAX_AGENT_STEPS }))
 
@@ -357,15 +434,42 @@ export function useAIEngine() {
           // 流式显示层：每次调用前重置 live 状态，原始增量经 formatter 节流解析（仅显示用，
           // 决策层仍消费下方返回的完整 raw，见 docs/streaming-output.md §4.1 安全边界）
           streamFormatter.reset()
-          raw = await aiEngine.chatWithHistoryStream(
-            messages,
-            {
-              temperature: isToolCall ? 0.1 : 1.0,
-              maxTokens: 4096,
-              signal: abortController?.signal,
-            },
-            (delta) => streamFormatter.push(delta)
-          )
+          // 工具步输出提额（§12）：export sheets 要把已收集数据行写进输出，4096 装不下
+          // 百行量级。maxTokensDegraded：旧端点不支持 16384 报 max_tokens 错后降回 4096
+          // 并记标志（本任务后续步不再提额，避免每步双请求）
+          const requestTokens = isToolCall && !maxTokensDegraded ? TOOL_STEP_MAX_TOKENS : 4096
+          try {
+            raw = await aiEngine.chatWithHistoryStream(
+              messages,
+              {
+                temperature: isToolCall ? 0.1 : 1.0,
+                maxTokens: requestTokens,
+                signal: abortController?.signal,
+              },
+              (delta) => streamFormatter.push(delta)
+            )
+          } catch (tokenError) {
+            const tokenErrMsg =
+              tokenError instanceof Error ? tokenError.message : String(tokenError)
+            if (requestTokens > 4096 && /max_tokens/i.test(tokenErrMsg)) {
+              console.warn(
+                '[AI Commander] 端点不支持 max_tokens>' + requestTokens + '，降级 4096 重试'
+              )
+              maxTokensDegraded = true
+              streamFormatter.reset()
+              raw = await aiEngine.chatWithHistoryStream(
+                messages,
+                {
+                  temperature: isToolCall ? 0.1 : 1.0,
+                  maxTokens: 4096,
+                  signal: abortController?.signal,
+                },
+                (delta) => streamFormatter.push(delta)
+              )
+            } else {
+              throw tokenError
+            }
+          }
           console.log('[AI-debug] useAIEngine.chatWithHistoryStream returned', {
             step: stepCount + 1,
             elapsedMs: Date.now() - chatStart,
@@ -436,6 +540,20 @@ export function useAIEngine() {
           }
         }
 
+        // §15.7：截断救回的执行类动作拒绝执行——repairTruncation 补全括号后 args
+        // 可能是被剪的残缺参数（如只剩半批数据行的 export_excel sheets），执行等于
+        // 静默丢数据。置空 json 落入下方"解析失败"分支：其内部自带 truncated 判定、
+        // 重试计数、终败兜底与 §13 分流重试文案。展示类终态（done/ask/chat）不执行
+        // 外部动作、scan 只读，救回文本可放心用。
+        if (
+          json?.action &&
+          isTruncated(raw) &&
+          !['done', 'ask', 'chat', 'scan'].includes(json.action as string)
+        ) {
+          console.warn('[AI Commander] 截断救回的工具调用已拒绝执行（args 可能不完整），转截断重试')
+          json = null
+        }
+
         // 把 AI 的 thought 推给用户：放在解析后、下一步执行前，
         // 不论后续是正常执行 / 重试 / 解析失败都能看到上一轮的思考。
         const cleanThought = sanitizeThought(json?.thought || '')
@@ -477,7 +595,11 @@ export function useAIEngine() {
           messages.push({
             role: 'user',
             content: truncated
-              ? '上一次输出过长被截断（超出 max_tokens），JSON 不完整。请精简输出：去掉 components 数组，用简短 markdown 概述结果即可（如"已列出 N 个标签，当前活跃：xxx"），不要在回复里复述完整数据，只输出一个合法 JSON 对象。'
+              ? raw.includes('export_')
+                ? // 导出步被截断（§12/§13）：按数据来源分流——source 仅含当前页行（原则 28），
+                  // 跨页任务转 source 会静默丢数据，必须引导精简后重发 sheets
+                  '上一次输出过长被截断（超出 max_tokens），JSON 不完整。你正在导出数据，按数据来源分流处理：若数据全部来自当前页的表格——改用 export_excel 的 source 模式从页面 DOM 直取（数据不经过你的输出）；若是跨页收集的数据（source 只含当前页的行，禁止回翻页面取 source）——删掉冗余列、截短超长单元格后重发 sheets；仍装不下则只传表头 + 部分行，并在 message 里如实说明缺失数量。只输出一个合法 JSON 对象。'
+                : '上一次输出过长被截断（超出 max_tokens），JSON 不完整。请精简输出：去掉 components 数组，用简短 markdown 概述结果即可（如"已列出 N 个标签，当前活跃：xxx"），不要在回复里复述完整数据，只输出一个合法 JSON 对象。'
               : '请重新输出，严格按照 JSON 格式，只输出 JSON 对象，不要有其他内容。',
           })
           continue
@@ -737,6 +859,34 @@ export function useAIEngine() {
           role: 'user',
           content: resultContent,
         })
+
+        // 重复调用兜底（§10）：同参数调用此前已成功过 → 本次大概率是"重新确认/重新收集"
+        // 已拿过的数据（分页导出循环病灶）。在结果之后注入一次性提醒：数据已在历史中，
+        // 直接导出。提醒不阻断执行（确有必要的重读无害），每条去重键只提醒一次防膨胀。
+        const dupKey = toolName + ':' + JSON.stringify(toolArgs)
+        const dupEntry = dupCallLog.get(dupKey)
+        if (
+          dupEntry &&
+          dupEntry.successCount > 0 &&
+          !dupEntry.reminded &&
+          !DUP_CALL_GUARD_EXEMPT.has(toolName)
+        ) {
+          dupEntry.reminded = true
+          messages.push({
+            role: 'system',
+            content: `提示：第 ${dupEntry.firstStep} 步已用完全相同的参数成功执行过 ${toolName}，本次是重复执行。请先对账（原则 31）：若数量目标已达成——立即停止重复收集，对话历史中的数据是权威副本（原则 29），直接进入导出/汇总终态（export_excel 的 source 模式只能导出当前页表格，跨页收集的数据用 sheets 模式传入已收集的全部行）；若数量目标未达成且你正在新页面/新一批数据上工作——继续当前收集即可，本提示不适用。`,
+          })
+        }
+        // 记录/更新同参调用条目（执行成功才计数，失败重试不触发提醒）
+        const entry =
+          dupCallLog.get(dupKey) ??
+          ({ firstStep: stepCount, successCount: 0, reminded: false } as {
+            firstStep: number
+            successCount: number
+            reminded: boolean
+          })
+        if (result.success !== false) entry.successCount++
+        dupCallLog.set(dupKey, entry)
         // 维持"历史中至多一份整页 dump"不变式，防止请求体随步数线性膨胀
         foldStaleSnapshots(messages)
 
@@ -850,10 +1000,9 @@ export function useAIEngine() {
           addMessage('system', t('engine.stepProblem', { msg: errorMsg }))
         }
 
-        // 更早压缩消息，避免系统 prompt（含页面 DOM）+ 历史消息超过 token 限制
-        if (messages.length > 15) {
-          compressMessages(messages)
-        }
+        // 历史超字符预算才压缩（§11：旧"消息数 >15 即截断"会删掉模型收集的数据行，
+        // 分页收集→导出任务死循环的引擎级根因；预算门在 compressMessages 内部）
+        compressMessages(messages)
 
         if (consecutiveErrors >= MAX_CONSECUTIVE_FAILURES) {
           addMessage('system', t('engine.consecutiveFailures', { count: consecutiveErrors }))
@@ -901,17 +1050,11 @@ export function useAIEngine() {
     }
 
     if (resolvedIntent === 'clear_chat') {
-      // 刚 addMessage 的 user 消息（handleSlashCommand 是 handleSubmit 的同步下一步，
-      // 中间无其它 addMessage）；clearMessages 会连它一起清掉，先留引用
-      const userMsg = messageLog.value.at(-1)
+      // 用户要求「全清零反馈」：连同命令这条 user 消息一起删除、不回复，直接回到
+      // 空记录状态（空态引导页）。clearMessages 的 barrier 会先等这条消息的
+      // 在途落盘落定再清库 → put 先落地、随即被清掉，重启不复活
+      // （见 docs/clear-chat-resurrection.md）
       await clearMessages()
-      if (userMsg) {
-        // 清空后只保留 user 消息并显式重新落盘（put 按 id upsert，幂等），
-        // 后续 addMessage 的反馈也会正常落盘 → 重启后看到的是"清除动作 + 反馈"，旧消息不复活
-        messageLog.value = [userMsg]
-        await persistMessage(userMsg)
-      }
-      addMessage('ai-chat', wrapCatReply(t('engine.clearChatDone')))
       return
     }
 
@@ -1115,9 +1258,20 @@ export function useAIEngine() {
 
   // ──── 工具函数 ────
 
+  /**
+   * 执行一条命令（AI 工具调用与 UI 内部调用的统一出口）。
+   *
+   * @param intent 命令意图名（如 browser_snapshot）
+   * @param slots 命令参数；AI 路径来自模型 json.args（不可信），UI 路径由代码构造
+   * @param opts.trusted 可信调用标记：UI 内部调用（如 scanCurrentPage）传 true 保留
+   *        noCacheRefresh 内部标记；缺省（AI 路径）发送前剥离该标记，防模型幻觉透传
+   *        自我关闭 ref 缓存刷新（docs/perception-data-read.md §17）
+   * @returns 命令执行结果；命令不存在/不可执行/通道断开时返回对应错误结构
+   */
   async function executeCommand(
     intent: string,
-    slots: Record<string, unknown>
+    slots: Record<string, unknown>,
+    opts?: { trusted?: boolean }
   ): Promise<ExecutionResult> {
     const cmd = getCommand(intent)
     if (!cmd) return { error: t('engine.unknownIntent', { intent }) }
@@ -1142,6 +1296,12 @@ export function useAIEngine() {
         // 但保留 slots 里的控制字段（如 force: true），否则 SW 端 DANGEROUS_INTENTS
         // 会再次拦截并返回 NEEDS_CONFIRM，导致确认弹窗后标签仍不关闭。
         payload = { ...slots, ...(await precompute(intent, slots)) }
+      }
+      // AI 输出边界剥离内部标记（§17）：noCacheRefresh 只允许 UI 可信调用携带，
+      // 模型幻觉出该字段时在这里丢弃（副本上删，不污染调用方的 slots 对象）
+      if (!opts?.trusted && 'noCacheRefresh' in payload) {
+        payload = { ...payload }
+        delete payload.noCacheRefresh
       }
       console.log(
         '[AI Commander] Sending command:',
@@ -1354,21 +1514,30 @@ export function useAIEngine() {
   ): Promise<{ totalCount?: number; count?: number; elements?: unknown[] } | null> {
     // 使用新的 browser_snapshot 工具替代已移除的 PAGE_SCAN
     try {
-      const result = await executeCommand('browser_snapshot', {
-        maxElements: 200,
-        includeIframes: true,
-      } as Record<string, unknown>)
+      const result = await executeCommand(
+        'browser_snapshot',
+        {
+          maxElements: 200,
+          includeIframes: true,
+          // UI 辅助采集不覆盖 content 侧 AI ref 缓存（docs/perception-data-read.md §16/§17）：
+          // 否则 find 刚建立的 ref 缓存被小上限快照冲掉，后续 click 稳定 ELEMENT_NOT_FOUND
+          noCacheRefresh: true,
+        } as Record<string, unknown>,
+        { trusted: true }
+      )
       if (result.success && result.result) {
         const snap = result.result as {
           nodes?: Array<{ ref: string; role: string; name: string }>
           url?: string
           title?: string
         }
+        // 元素列表不带 ref：本采集 noCacheRefresh 不刷新 AI ref 缓存，这里的 ref 编号
+        // 与缓存不一致，输出只会诱导 AI 误点同号元素——交互 ref 只应来自 AI 主动的
+        // browser_snapshot / browser_find 工具结果（§16 复审）
         const elements = snap?.nodes?.map((n, i) => ({
           index: i,
           tag: n.role || 'element',
           text: n.name || '',
-          attrs: { ref: n.ref },
         }))
         return {
           totalCount: snap?.nodes?.length || 0,
@@ -1533,6 +1702,11 @@ export function useAIEngine() {
     if (r.downloads) return t('step.downloadsFound', { count: r.found || 0 })
     if (r.downloadId !== undefined)
       return t('step.downloadStarted', { name: (r as { filename?: string }).filename || '' })
+    // 页面导出（clientExec 执行后）：exportSaved = { format, filename, bytes }
+    if (r.exportSaved) {
+      const saved = r.exportSaved as { format: string; filename: string }
+      return t('step.exportSaved', { format: saved.format, filename: saved.filename })
+    }
     // Top Sites
     if (r.sites) return t('step.sitesShown', { count: r.found || 0 })
     // Extensions
@@ -1789,16 +1963,69 @@ export function useAIEngine() {
     cleanup()
   }
 
-  function compressMessages(messages: ChatMessage[]) {
+  /**
+   * 相邻同角色消息合并：部分对话 API 要求 user/assistant 交替，压缩后可能出现连续
+   * user 消息（工具结果），合并为一条语义不变（与 buildHistoryFromLog 的重建惯例一致）。
+   * @param msgs 待合并的消息序列
+   * @returns 新数组（首条为浅拷贝对象，后续合并进前一条，不改动入参）
+   */
+  function mergeAdjacent(msgs: ChatMessage[]): ChatMessage[] {
+    const out: ChatMessage[] = []
+    for (const m of msgs) {
+      const prev = out[out.length - 1]
+      if (prev && prev.role === m.role) prev.content += '\n' + m.content
+      else out.push({ ...m })
+    }
+    return out
+  }
+
+  /**
+   * 历史消息超字符预算时的压缩（docs/agent-smarts-hardening.md §11）。
+   *
+   * 背景：旧实现"消息数 >15 即保最近 10 条"在 5-6 步后就把模型收集在历史里的
+   * 数据行删掉——分页收集→导出类任务死循环的引擎级根因（模型按"禁止编造/
+   * 数量对账"正确拒绝导出残缺数据，只能回翻重取，重取又被删）。现行两档策略：
+   * ① 轻档：删过程消息（assistant 的 thought/action 原文、system 提醒），保留全部
+   *    user 消息（原始指令 + 工具结果——模型收集数据的唯一载体）；
+   * ② 重档：轻档后仍超预算（user 结果本身过大，如超长 find/evaluate 多次回灌）时
+   *    退回硬截断保最近 10 条，兜底防请求体无限膨胀。
+   * 两档都永久保留首条 system（系统提示词）与首条 user（原始任务指令）。
+   *
+   * @param messages agent loop 的对话消息数组（就地修改）
+   */
+  function compressMessages(messages: ChatMessage[]): void {
+    const historyChars = (msgs: ChatMessage[]): number =>
+      msgs.reduce((sum, m) => sum + (m.role === 'system' ? 0 : m.content.length), 0)
+    if (historyChars(messages) <= HISTORY_CHAR_BUDGET) return
+
     const systemMsg = messages.find((m) => m.role === 'system')
-    // 保留最近 10 条交互消息（压缩前 messages.length 可能达 15+）
+    const firstUser = messages.find((m) => m.role === 'user')
+
+    // 轻档：首条 system + 全部 user 消息（原始指令与工具结果都在 user 侧）。
+    // 注意 mergeAdjacent 返回拷贝，排除 system 副本须按 role 而非引用比较
+    const light = mergeAdjacent(messages.filter((m) => m === systemMsg || m.role === 'user'))
+    if (historyChars(light) <= HISTORY_CHAR_BUDGET) {
+      messages.length = 0
+      if (systemMsg) messages.push(systemMsg)
+      messages.push({
+        role: 'system',
+        content: '[已省略部分推理过程消息（thought/action 原文），工具结果全部保留]',
+      })
+      messages.push(...light.filter((m) => m.role !== 'system'))
+      return
+    }
+
+    // 重档：user 结果本身超预算，硬截断保最近 10 条（原始指令若不在其中则补回）。
+    // 补回指令与 recent 首条可能同为 user，须再过一次相邻合并（部分 API 要求交替）
     const recent = messages.slice(-10)
     messages.length = 0
     if (systemMsg) messages.push(systemMsg)
-    messages.push(
-      { role: 'system', content: '[已省略中间对话]' },
-      ...recent.filter((m) => m.role !== 'system')
-    )
+    messages.push({ role: 'system', content: '[已省略中间对话]' })
+    const tail =
+      firstUser && !recent.includes(firstUser)
+        ? [firstUser, ...recent.filter((m) => m.role !== 'system')]
+        : recent.filter((m) => m.role !== 'system')
+    messages.push(...mergeAdjacent(tail))
   }
 
   function updatePlanTracker(
@@ -1866,6 +2093,7 @@ export function useAIEngine() {
     'browser_select_option',
     'browser_hover',
     'browser_press_key',
+    'browser_scroll',
     'browser_check',
     'browser_uncheck',
     'browser_fill_form',
@@ -1887,8 +2115,21 @@ export function useAIEngine() {
     const isSnapshot =
       toolName === 'browser_snapshot' ||
       (toolName !== undefined && POST_ACTION_SNAPSHOT_TOOLS.has(toolName))
-    const MAX_ARRAY = isSnapshot ? 120 : 30
-    const MAX_STR = isSnapshot ? 8000 : 500
+    // browser_list_images 的 imagesText / browser_find 的 matches / read_region 的
+    // text / console 日志与 network 清单是整段文本视图，与快照同级放宽
+    //（通用 500→200 截断会毁掉逐行清单/查询结果/区域文本）
+    const isLongText =
+      isSnapshot ||
+      toolName === 'browser_list_images' ||
+      toolName === 'browser_find' ||
+      toolName === 'browser_read_region' ||
+      toolName === 'browser_console_messages' ||
+      toolName === 'browser_network_requests'
+    // 数组档位（§14）：快照 120；browser_evaluate 是数据提取工具，行数据紧凑且无
+    // query/maxResults 可缩小范围，提到 100 防表格行被截后模型被迫切片补取；
+    // 其余非快照工具维持 30（history/bookmarks 等单项字段长，靠参数缩小范围）
+    const MAX_ARRAY = isSnapshot ? 120 : toolName === 'browser_evaluate' ? 100 : 30
+    const MAX_STR = isLongText ? 8000 : toolName === 'browser_evaluate' ? 4000 : 500
     const truncatedArrays: Array<{ field: string; total: number }> = []
     const seen = new WeakSet()
     try {
@@ -1937,6 +2178,109 @@ export function useAIEngine() {
   }
 
   /**
+   * 页面导出的 side panel 侧执行：转换库动态加载生成 Blob → chrome.downloads 落盘。
+   * 转换（buildX）与落盘（downloadBlob）分开捕获：前者 EXPORT_GENERATE_FAILED、
+   * 后者 DOWNLOAD_FAILED，错误码准确（docs/page-export-pdf-office.md §5）。
+   * @param clientExec - SW 返回的 clientExec 标志（'export_pdf' 等，调用方已按前缀过滤）
+   * @param r - SW 返回的载荷（dataUrl / sheets / markdown / slides、title、filename、message）
+   * @returns 成功返回 { success:true, exportSaved:{format, filename, bytes}, message }
+   *   （不含 dataUrl 等大字段，不进步骤摘要与模型上下文）；失败返回结构化错误
+   */
+  async function runExportClient(
+    clientExec: string,
+    r: Record<string, unknown>
+  ): Promise<ExecutionResult> {
+    // 各格式的展示名（i18n 文案与步骤摘要共用）；未知类型原样显示（防御路径）
+    const formatLabel: Record<string, string> = {
+      export_pdf: 'PDF',
+      export_excel: 'Excel',
+      export_word: 'Word',
+      export_ppt: 'PPT',
+    }
+    const format = formatLabel[clientExec] ?? clientExec
+    // 文件名：AI 给的名字清洗后采用，缺省按格式给默认名；扩展名按格式补齐
+    const rawName = typeof r.filename === 'string' ? r.filename : undefined
+    try {
+      let blob: Blob
+      let filename: string
+      let truncationNote: string | undefined
+      /** source 直取的提取摘要（仅 export_excel 直取模式有值） */
+      let extractionNote: string | undefined
+      switch (clientExec) {
+        case 'export_pdf': {
+          const { buildPdf } = await import('../exporters/exportPdf')
+          blob = (await buildPdf(r.dataUrl as string)).blob
+          filename = `${sanitizeExportFilename(rawName, defaultExportName('页面PDF'))}.pdf`
+          // 整页超 12 屏的截断提示（截图链路透传，content script 文案为既有中文约定）
+          truncationNote = typeof r.message === 'string' ? r.message : undefined
+          break
+        }
+        case 'export_excel': {
+          const { buildExcel } = await import('../exporters/exportExcel')
+          blob = (await buildExcel(r.sheets as ExportSheet[])).blob
+          filename = `${sanitizeExportFilename(rawName, defaultExportName('页面数据'))}.xlsx`
+          // source 直取模式时 SW 带回的提取摘要（行列数/表头/截断说明），
+          // 对齐 PDF truncationNote 的做法拼进成功消息，让 AI 与用户知道数据来源
+          extractionNote = typeof r.message === 'string' ? r.message : undefined
+          break
+        }
+        case 'export_word': {
+          const { buildWord } = await import('../exporters/exportWord')
+          blob = (await buildWord(r.markdown as string, r.title as string | undefined)).blob
+          filename = `${sanitizeExportFilename(rawName, defaultExportName('页面文档'))}.docx`
+          break
+        }
+        case 'export_ppt': {
+          const { buildPpt } = await import('../exporters/exportPpt')
+          blob = (
+            await buildPpt(
+              r.title as string | undefined,
+              r.slides as ExportSlide[],
+              r.template as string | undefined
+            )
+          ).blob
+          filename = `${sanitizeExportFilename(rawName, defaultExportName('页面演示'))}.pptx`
+          break
+        }
+        default:
+          throw new Error(`unknown clientExec: ${clientExec}`)
+      }
+
+      try {
+        await downloadBlob(blob, filename)
+      } catch (e: unknown) {
+        const reason = e instanceof Error ? e.message : String(e)
+        console.warn('[clientExec] 导出下载失败:', clientExec, reason)
+        return {
+          success: false,
+          code: 'DOWNLOAD_FAILED',
+          message: t('engine.exportFailed', { format, reason }),
+        }
+      }
+
+      const message =
+        clientExec === 'export_pdf'
+          ? t('engine.exportPdfDone', { filename, size: formatBytes(blob.size) }) +
+            (truncationNote ? `（${truncationNote}）` : '')
+          : t('engine.exportFileDone', { format, filename, size: formatBytes(blob.size) }) +
+            (extractionNote ? `（${extractionNote}）` : '')
+      return {
+        success: true,
+        exportSaved: { format, filename, bytes: blob.size },
+        message,
+      }
+    } catch (e: unknown) {
+      const reason = e instanceof Error ? e.message : String(e)
+      console.warn('[clientExec] 导出生成失败:', clientExec, reason)
+      return {
+        success: false,
+        code: 'EXPORT_GENERATE_FAILED',
+        message: t('engine.exportFailed', { format, reason }),
+      }
+    }
+  }
+
+  /**
    * 执行 clientExec 命令（chrome.tabs.group/ungroup 在 MV3 SW 上下文会静默挂起，
    * 需在 side panel 用户激活上下文执行）。
    * SW 把分组数据准备好后返回 clientExec 标志 + groups，这里真正调用 Chrome API，
@@ -1947,10 +2291,20 @@ export function useAIEngine() {
    */
   async function executeClientExec(result: ExecutionResult): Promise<ExecutionResult> {
     const r = result as Record<string, unknown>
-    if (!r.clientExec || !Array.isArray(r.groups)) return result
+    if (!r.clientExec) return result
+
+    // ──── 页面导出（export_pdf / export_excel / export_word / export_ppt）────
+    // SW 只做预检/校验/截图采集；转换库（jspdf/exceljs/docx/pptxgenjs）在此动态加载
+    // 生成文件并经 chrome.downloads 落盘（docs/page-export-pdf-office.md §2.1）。
+    // 返回结果不含 dataUrl 等大字段，避免进入步骤摘要与模型上下文。
+    const clientExec = r.clientExec as string
+    if (clientExec.startsWith('export_')) {
+      return await runExportClient(clientExec, r)
+    }
 
     // 取消分组：把每个分组内的 tabIds 调 chrome.tabs.ungroup 移出分组
     if (r.clientExec === 'tabs_ungroup_all') {
+      if (!Array.isArray(r.groups)) return result
       const groups = r.groups as Array<{ groupId: number; tabIds: number[] }>
       let cleared = 0
       let tabsUngrouped = 0
@@ -1999,6 +2353,7 @@ export function useAIEngine() {
     // 整组移动分组：调 chrome.tabGroups.move 把分组（含全部标签）移到目标窗口
     // 或窗口内目标位置，分组与组内顺序保持不变
     if (r.clientExec === 'tabs_group_move') {
+      if (!Array.isArray(r.groups)) return result
       const groups = r.groups as Array<{
         groupId: number
         index: number
@@ -2028,6 +2383,7 @@ export function useAIEngine() {
 
     // 按域名分组：调 chrome.tabs.group 创建分组，再 chrome.tabGroups.update 设标题
     if (r.clientExec === 'tabs_group_by_domain') {
+      if (!Array.isArray(r.groups)) return result
       const groups = r.groups as Array<{ title: string; tabIds: number[]; windowId: number }>
       let created = 0
       const failed: Array<{ title: string; reason: string }> = []

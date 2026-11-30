@@ -4,9 +4,11 @@
 
 import { swT } from '../shared/sw-i18n'
 import { AGENT_CONFIRM_REQUIRED } from '../shared/commands'
+import { findEvaluateViolation } from '../shared/evaluate-guard'
 import { applyDarkCss, removeDarkCss, rememberSite, getTabHostname } from './page-theme'
 
 import type { ExecutionResult } from '../types/execution'
+import type { TableExtractionReport } from '../content/table-extract'
 
 /**
  * 局部 Chrome API 类型补丁。
@@ -196,6 +198,22 @@ export async function executeCommand(
       return await searchDownloads(payload)
     case 'downloads_open':
       return await openDownloadsPage()
+    // ──── EXPORT（页面导出，docs/page-export-pdf-office.md）────
+    // 四个导出命令均为 clientExec 模式：SW 只做预检/校验/截图采集，
+    // PDF 封装与 Office 文档生成在 side panel 执行（转换库动态加载，
+    // URL.createObjectURL 仅扩展页可用，MV3 SW 无此 API）
+    case 'export_pdf':
+      return await exportPdf(payload)
+    case 'export_excel':
+      // source 存在 = 页面表格直取模式（数据从 DOM 直接进文件，绕过模型上下文）；
+      // 缺省时走 AI 生成的 sheets 校验路径（既有行为不变）
+      return payload.source !== undefined && payload.source !== null
+        ? await exportExcelFromPage(payload)
+        : await prepareOfficeExport('export_excel', payload)
+    case 'export_word':
+      return await prepareOfficeExport('export_word', payload)
+    case 'export_ppt':
+      return await prepareOfficeExport('export_ppt', payload)
     // ──── PAGE THEME ────
     case 'page_theme_set':
       return await setPageTheme(payload)
@@ -250,6 +268,12 @@ export async function executeCommand(
       return await executeBrowserTool('browser_snapshot', payload)
     case 'browser_find':
       return await executeBrowserTool('browser_find', payload)
+    case 'browser_read_region':
+      return await executeBrowserTool('browser_read_region', payload)
+    case 'browser_list_images':
+      return await executeBrowserTool('browser_list_images', payload)
+    case 'browser_evaluate':
+      return await executeBrowserTool('browser_evaluate', payload)
     case 'browser_click':
       return await executeBrowserTool('browser_click', payload)
     case 'browser_type':
@@ -268,6 +292,12 @@ export async function executeCommand(
       return await executeBrowserTool('browser_fill_form', payload)
     case 'browser_wait_for':
       return await executeBrowserTool('browser_wait_for', payload)
+    case 'browser_scroll':
+      return await executeBrowserTool('browser_scroll', payload)
+    case 'browser_console_messages':
+      return await executeBrowserTool('browser_console_messages', payload)
+    case 'browser_network_requests':
+      return await executeBrowserTool('browser_network_requests', payload)
     case 'browser_take_screenshot':
       return await executeBrowserTool('browser_take_screenshot', payload)
     case 'browser_navigate':
@@ -1900,6 +1930,10 @@ async function forwardScreenshotToContent(
  * @param message - 消息体（含 type 等）
  * @param retryDelayMs - 注入成功后、重试前的等待毫秒数（默认 0；DOM 工具传 1200 避开
  *   content script 的 enabled 1s 就绪延迟，否则重试只会得到"DOM感知未启用"）
+ * @param frameId - 可选目标帧 ID（跨域 iframe 聚合/帧路由，docs/browser-capability-p0p1.md §4）；
+ *   缺省钉死主帧（frameId 0）——all_frames:true 后每个 iframe 都注入了 content script，
+ *   tabs.sendMessage 缺省会广播到所有帧且"最先应答者胜"，不指定帧的话主帧工具的响应
+ *   会被任意 iframe 竞态抢占（navigate 甚至会改掉 iframe 的 location）
  * @returns content script 的响应
  * @throws 注入失败（chrome:// 等受限页）抛 message 为 INJECTION_FAILED 的错误；
  *   重试仍失败时抛出原始 sendMessage 错误，由调用方映射文案
@@ -1907,29 +1941,39 @@ async function forwardScreenshotToContent(
 async function sendToContentScriptWithInjection(
   tabId: number,
   message: unknown,
-  retryDelayMs = 0
+  retryDelayMs = 0,
+  frameId?: number
 ): Promise<unknown> {
+  const options = { frameId: frameId ?? 0 }
   try {
-    return await chrome.tabs.sendMessage(tabId, message)
-  } catch {
-    const injected = await injectContentScript(tabId)
+    return await chrome.tabs.sendMessage(tabId, message, options)
+  } catch (sendError) {
+    // 原始错误文本是关键诊断线索（"Receiving end does not exist"= 无监听/孤儿
+    // content script；"message port closed"= 监听器抛错不回包），落 SW console 供排查
+    console.warn(
+      '[SW] sendMessage 失败，尝试注入 content script 重发:',
+      sendError instanceof Error ? sendError.message : String(sendError)
+    )
+    const injected = await injectContentScript(tabId, frameId)
     if (!injected) throw new Error('INJECTION_FAILED')
     if (retryDelayMs > 0) await new Promise((resolve) => setTimeout(resolve, retryDelayMs))
-    return await chrome.tabs.sendMessage(tabId, message)
+    return await chrome.tabs.sendMessage(tabId, message, options)
   }
 }
 
 /**
- * 动态注入 content script 到指定标签页。
+ * 动态注入 content script 到指定标签页（或指定帧）。
  * 用于扩展重载后已打开页面未自动注入 content script 的场景（sendMessage 失败时兜底）。
  * chrome:// 等浏览器内部页面无法注入，会返回 false。
  * @param tabId - 目标标签 ID
+ * @param frameId - 可选目标帧 ID：传入时只注入该帧（跨域 iframe 帧路由），
+ *   缺省注入主帧（executeScript target.tabId 默认主帧）
  * @returns 是否注入成功
  */
-async function injectContentScript(tabId: number): Promise<boolean> {
+async function injectContentScript(tabId: number, frameId?: number): Promise<boolean> {
   try {
     await chrome.scripting.executeScript({
-      target: { tabId },
+      target: frameId !== undefined ? { tabId, frameIds: [frameId] } : { tabId },
       files: ['content.js'],
     })
     return true
@@ -2492,6 +2536,255 @@ async function downloadFile(payload: Record<string, unknown>): Promise<Execution
   }
 }
 
+// ──── 页面导出（docs/page-export-pdf-office.md）────
+
+/** Office 导出内容上限：防模型失控输出撑爆 side panel 内存与转换时长（超出返回 INVALID_PARAMS） */
+const EXPORT_LIMITS = {
+  excelSheets: 5,
+  excelRows: 500,
+  excelCols: 30,
+  excelCells: 20000,
+  excelCellChars: 500,
+  wordChars: 15000,
+  pptSlides: 20,
+  pptBullets: 12,
+  pptBulletChars: 200,
+} as const
+
+/** SW 侧 export_excel 载荷中单张工作表的弱类型形态（仅做结构校验，不信任内容） */
+interface ExportSheetPayload {
+  name?: unknown
+  rows?: unknown
+}
+
+/** SW 侧 export_ppt 载荷中单页的弱类型形态（仅做结构校验，不信任内容） */
+interface ExportSlidePayload {
+  title?: unknown
+  bullets?: unknown
+  notes?: unknown
+}
+
+/**
+ * 构造 INVALID_PARAMS 失败结果（message 为各格式的上限说明文案，走 i18n）。
+ * @param message - 本地化的具体上限说明
+ * @returns 结构化失败结果
+ */
+function exportInvalid(message: string): ExecutionResult {
+  return { success: false, code: 'INVALID_PARAMS', message }
+}
+
+/**
+ * 提取可选字符串参数：仅当值为非空字符串时透传，否则 undefined。
+ * @param v - 载荷中的弱类型值（不信任模型输出）
+ * @returns 非空字符串原值，否则 undefined
+ */
+function optionalString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() !== '' ? v : undefined
+}
+
+/**
+ * 提取并透传 AI 给出的导出文件名（原始值，清洗与默认名由 side panel 统一处理）。
+ * @param payload - 命令载荷
+ * @returns 非空字符串文件名，否则 undefined
+ */
+function exportFilenameOf(payload: Record<string, unknown>): string | undefined {
+  return optionalString(payload.filename)
+}
+
+/**
+ * 页面导出 PDF（SW 侧编排）：受限页预检与截图全部复用截图链路（visible 直截 /
+ * full 滚动拼接 / area 框选），PDF 封装与落盘由 side panel 的 clientExec 分支完成。
+ * @param payload - { mode?: 'visible'|'full'|'area', filename?: string }
+ * @returns 成功返回 { success:true, clientExec:'export_pdf', dataUrl, filename?, message? }；
+ *   dataUrl 仅供 side panel 消费，消费后返回结果不含该字段（不进模型上下文）；
+ *   截图失败原样返回截图链路的错误（受限页 PAGE_RESTRICTED / 选区取消 USER_CANCELLED 等）
+ */
+async function exportPdf(payload: Record<string, unknown>): Promise<ExecutionResult> {
+  const mode = payload.mode === 'full' || payload.mode === 'area' ? payload.mode : 'visible'
+  const shot = await takeScreenshot({ mode })
+  if (!shot.success) return shot
+  const dataUrl = (shot as { screenshot?: string }).screenshot
+  if (!dataUrl) return { success: false, code: 'SCREENSHOT_EMPTY', message: swT('sw.shotEmpty') }
+  return {
+    success: true,
+    clientExec: 'export_pdf',
+    dataUrl,
+    filename: exportFilenameOf(payload),
+    // 整页超 12 屏的截断提示（截图链路产出）透传给用户与 AI
+    message: (shot as { message?: string }).message,
+  }
+}
+
+/**
+ * 校验并准备 Office 导出（excel/word/ppt）的 clientExec 载荷。
+ * 内容由 AI 基于页面快照整理生成；SW 只做结构校验与上限检查（单元格仅允许
+ * string/number，防嵌套对象把转换库炸掉），文件生成在 side panel 完成。
+ * @param intent - 'export_excel' | 'export_word' | 'export_ppt'（由 switch 分流保证）
+ * @param payload - 各命令参数（sheets / markdown / slides、title、filename）
+ * @returns 成功返回 { success:true, clientExec:intent, ...内容字段, filename? }；
+ *   参数非法返回 INVALID_PARAMS 结构化失败（message 说明具体上限）
+ */
+async function prepareOfficeExport(
+  intent: 'export_excel' | 'export_word' | 'export_ppt',
+  payload: Record<string, unknown>
+): Promise<ExecutionResult> {
+  const filename = exportFilenameOf(payload)
+  switch (intent) {
+    case 'export_excel': {
+      const L = EXPORT_LIMITS
+      const sheets = payload.sheets
+      if (!Array.isArray(sheets) || sheets.length === 0 || sheets.length > L.excelSheets) {
+        return exportInvalid(swT('sw.exportExcelInvalid'))
+      }
+      let cellCount = 0
+      for (const sheet of sheets) {
+        const rows = (sheet as ExportSheetPayload)?.rows
+        if (!Array.isArray(rows) || rows.length === 0 || rows.length > L.excelRows) {
+          return exportInvalid(swT('sw.exportExcelInvalid'))
+        }
+        for (const row of rows) {
+          if (!Array.isArray(row) || row.length > L.excelCols) {
+            return exportInvalid(swT('sw.exportExcelInvalid'))
+          }
+          for (const cell of row) {
+            cellCount++
+            // 单元格只允许 string/number；嵌套对象/数组等类型会让转换库产生不可控输出
+            if (typeof cell !== 'string' && typeof cell !== 'number') {
+              return exportInvalid(swT('sw.exportExcelInvalid'))
+            }
+            if (typeof cell === 'string' && cell.length > L.excelCellChars) {
+              return exportInvalid(swT('sw.exportExcelInvalid'))
+            }
+          }
+        }
+      }
+      if (cellCount > L.excelCells) return exportInvalid(swT('sw.exportExcelInvalid'))
+      return { success: true, clientExec: intent, sheets, filename }
+    }
+    case 'export_word': {
+      const markdown = payload.markdown
+      if (
+        typeof markdown !== 'string' ||
+        markdown.trim().length === 0 ||
+        markdown.length > EXPORT_LIMITS.wordChars
+      ) {
+        return exportInvalid(swT('sw.exportWordInvalid'))
+      }
+      return {
+        success: true,
+        clientExec: intent,
+        markdown,
+        title: optionalString(payload.title),
+        filename,
+      }
+    }
+    case 'export_ppt': {
+      const L = EXPORT_LIMITS
+      const slides = payload.slides
+      if (!Array.isArray(slides) || slides.length === 0 || slides.length > L.pptSlides) {
+        return exportInvalid(swT('sw.exportPptInvalid'))
+      }
+      for (const s of slides) {
+        const slide = (s ?? {}) as ExportSlidePayload
+        if (typeof slide.title !== 'string' || slide.title.trim() === '') {
+          return exportInvalid(swT('sw.exportPptInvalid'))
+        }
+        if (slide.bullets !== undefined) {
+          if (!Array.isArray(slide.bullets) || slide.bullets.length > L.pptBullets) {
+            return exportInvalid(swT('sw.exportPptInvalid'))
+          }
+          for (const b of slide.bullets) {
+            if (typeof b !== 'string' || b.length > L.pptBulletChars) {
+              return exportInvalid(swT('sw.exportPptInvalid'))
+            }
+          }
+        }
+        if (slide.notes !== undefined && typeof slide.notes !== 'string') {
+          return exportInvalid(swT('sw.exportPptInvalid'))
+        }
+      }
+      return {
+        success: true,
+        clientExec: intent,
+        title: optionalString(payload.title),
+        // 模板 id 透传（§13）：id 合法性由客户端 resolvePptTemplate 回退兜底
+        template: optionalString(payload.template),
+        slides,
+        filename,
+      }
+    }
+  }
+}
+
+/**
+ * export_excel source 直取（docs/page-export-pdf-office.md §11.2）：向当前页 content
+ * script 请求结构化表格提取，在 SW 内组装为 sheets clientExec 载荷——全量行数据
+ * 只进文件不回灌模型（AI 可见的 message 仅含行列数与表头摘要）。
+ * @param payload - 含可选 source: { table?: number }（候选序号，缺省 0 = 最大的真实表格）与 filename
+ * @returns 成功返回 { success:true, clientExec:'export_excel', sheets, filename?, message }
+ *   （与 prepareOfficeExport 的成功载荷同形，side panel 零改动复用）；
+ *   失败返回 NO_TABLE_FOUND（无表格）/ CONTENT_SCRIPT_ERROR（页不可达）等结构化错误
+ */
+async function exportExcelFromPage(payload: Record<string, unknown>): Promise<ExecutionResult> {
+  const source = payload.source as { table?: unknown } | undefined
+  const rawIndex = source?.table
+  const index =
+    typeof rawIndex === 'number' && Number.isInteger(rawIndex) && rawIndex >= 0 ? rawIndex : 0
+  const tabInfo = await getCurrentTab()
+  if (!tabInfo) {
+    return { success: false, code: 'TAB_NOT_FOUND', message: swT('sw.noActiveTab') }
+  }
+  try {
+    const raw = await sendWithReadyRetry(tabInfo.tabId, {
+      type: 'EXTRACT_TABLES',
+      index,
+      timestamp: Date.now(),
+    })
+    const r = raw as {
+      success?: boolean
+      data?: TableExtractionReport
+      error?: string
+      message?: string
+      suggestion?: string
+    } | null
+    if (!r?.success || !r.data?.selected) {
+      return mapContentScriptResponse(raw)
+    }
+    const { caption, headers, rows, totalRows } = r.data.selected
+    // 表头摘要（前 6 列）进 AI 可见 message，全量数据不进
+    const headerPreview = headers.slice(0, 6).join('/')
+    const truncatedSuffix = r.data.truncated
+      ? swT('sw.exportTableTruncated', { max: EXPORT_LIMITS.excelRows })
+      : ''
+    return {
+      success: true,
+      clientExec: 'export_excel',
+      sheets: [
+        {
+          name: caption || '页面表格',
+          rows: headers.length > 0 ? [headers, ...rows] : rows,
+        },
+      ],
+      filename: exportFilenameOf(payload),
+      message:
+        swT('sw.exportTableExtracted', {
+          rows: totalRows,
+          cols: headers.length > 0 ? headers.length : (rows[0]?.length ?? 0),
+          headers: headerPreview || '-',
+        }) + truncatedSuffix,
+    }
+  } catch (error) {
+    // 与 executeBrowserTool 的 catch 同构：受限页注入失败 vs content script 无响应
+    const isRestricted = error instanceof Error && error.message === 'INJECTION_FAILED'
+    return {
+      success: false,
+      code: 'CONTENT_SCRIPT_ERROR',
+      message: isRestricted ? swT('sw.injectBlockedPage') : swT('sw.csNotResponding'),
+      suggestion: isRestricted ? swT('sw.switchTabHint') : swT('sw.reloadPageHint'),
+    }
+  }
+}
+
 /**
  * 查询下载记录。可按文件名关键词或下载状态过滤。
  * @param payload - { query?, state?, maxResults? }
@@ -2647,23 +2940,474 @@ async function batchExecute(payload: Record<string, unknown>): Promise<Execution
 
 // ──── BROWSER DOM 操作（Playwright MCP 兼容）────
 
+/** content script 就绪延迟（enabled 门禁 1s）的等待重试间隔，覆盖延迟 + 余量 */
+const CS_NOT_READY_RETRY_DELAY_MS = 1500
+
+// ──── 跨域 iframe 帧路由（docs/browser-capability-p0p1.md §4）────
+
+/** 单独采集的跨域帧数量上限（防 iframe 农场页面拖垮快照与 token 预算） */
+const MAX_CAPTURE_FRAMES = 5
+/** 帧探测上限（真实内容帧可能排在多个广告帧之后，采集后再过滤视口，枚举阶段不能截断） */
+const MAX_PROBE_FRAMES = 12
+/** 帧视口的最小宽/高（小于此值视为广告/追踪小帧，不采集） */
+const MIN_FRAME_WIDTH = 80
+const MIN_FRAME_HEIGHT = 80
+/** 聚合时每帧 nodesText 的字符预算（SW 侧收口，避免触碰 sanitize 的 8000 截断） */
+const MAX_FRAME_NODES_TEXT = 2500
+/** 聚合文本总预算（与 sanitize 的 isSnapshot/isLongText 档 8000 对齐，SW 侧收口） */
+const AGGREGATE_TEXT_BUDGET = 8000
+/** find 聚合预算耗尽时的内联说明（长度已从总预算中预留） */
+const FIND_CUT_NOTE = '\n…[更多帧的命中已因长度上限省略]'
+/** 帧前缀 ref 的匹配格式：f5:e12（SW 在 nodesText 里给帧内 ref 加前缀，路由时剥掉） */
+const FRAME_REF_PATTERN = /^f(\d+):e\d+$/
+
+/** getAllFrames 的帧条目（webNavigation API 返回结构） */
+interface FrameEntry {
+  frameId: number
+  parentFrameId: number
+  url: string
+}
+
+/**
+ * 解析 ref 的帧前缀。AI 从聚合快照复制的 ref 可能是 `f5:e12`（跨域帧内元素）或
+ * `[ref=f5:e12]`（带包装），主帧 ref 保持 `e12` / `[ref=e12]` 原样。
+ * @param ref AI 传入的元素引用
+ * @returns frameId 为帧 ID（主帧 ref 时 undefined），bareRef 为剥掉包装/帧前缀后的
+ *   `[ref=eN]` 格式（帧内 content script 只认主帧格式，见帧内 findElementByRef）
+ */
+function parseFrameRef(ref: string): { frameId?: number; bareRef: string } {
+  const cleaned = ref.replace(/^\[ref=/, '').replace(/\]$/, '')
+  const match = cleaned.match(FRAME_REF_PATTERN)
+  if (match) {
+    return {
+      frameId: Number(match[1]),
+      bareRef: `[ref=${cleaned.slice(cleaned.indexOf(':') + 1)}]`,
+    }
+  }
+  return { bareRef: `[ref=${cleaned}]` }
+}
+
+/**
+ * 计算帧是否与主页面跨源（安全比较：非法 URL 按跨源处理）。
+ *
+ * @param url 帧地址
+ * @param topUrl 主页面地址
+ * @returns true 表示跨源（或无法判定）
+ */
+function isCrossOriginFrame(url: string, topUrl: string): boolean {
+  try {
+    return new URL(url).origin !== new URL(topUrl).origin
+  } catch {
+    return true
+  }
+}
+
+/**
+ * 枚举需要单独采集的帧（跨域 iframe 感知，docs/browser-capability-p0p1.md §4.2）。
+ * 筛选规则：
+ * 1. URL 必须是 http(s)（跳过 about:blank / chrome-error 等内部帧）；
+ * 2. 自身或任一祖先与主页面跨源——主帧的 contentDocument 遍历只能覆盖"全同源链"的帧
+ *    （每一跳 contentDocument 可访问才算覆盖），链上只要有一跳跨源就采不到，需单独采集；
+ * 3. 数量上限 MAX_PROBE_FRAMES（按 frameId 稳定排序取前 N 个；视口过滤在采集后做，
+ *    这里不能截太狠——真实内容帧可能排在多个广告帧之后）。
+ * @param tabId 目标标签 ID
+ * @param topUrl 主页面地址（主帧 SNAPSHOT 响应的 url）
+ * @returns 合格帧列表，getAllFrames 失败（权限/页面异常）返回空数组
+ */
+async function collectCaptureFrames(
+  tabId: number,
+  topUrl: string
+): Promise<Array<{ frameId: number; url: string }>> {
+  let frames: FrameEntry[] | null
+  try {
+    frames = await chrome.webNavigation.getAllFrames({ tabId })
+  } catch {
+    return []
+  }
+  if (!Array.isArray(frames)) return []
+  const byId = new Map<number, FrameEntry>(frames.map((f) => [f.frameId, f]))
+
+  /** 帧自身或任一祖先与主页面跨源（主帧遍历覆盖不了），需要单独采集 */
+  const needsCapture = (frame: FrameEntry): boolean => {
+    let current: FrameEntry | undefined = frame
+    while (current && current.frameId !== 0) {
+      if (!/^https?:/i.test(current.url) || isCrossOriginFrame(current.url, topUrl)) {
+        return true
+      }
+      current = byId.get(current.parentFrameId)
+    }
+    return false
+  }
+
+  const candidates: Array<{ frameId: number; url: string }> = []
+  const sorted = [...frames].sort((a, b) => a.frameId - b.frameId)
+  for (const frame of sorted) {
+    if (frame.frameId === 0) continue
+    if (!/^https?:/i.test(frame.url)) continue
+    if (!needsCapture(frame)) continue
+    candidates.push({ frameId: frame.frameId, url: frame.url })
+    if (candidates.length >= MAX_PROBE_FRAMES) break
+  }
+  return candidates
+}
+
+/**
+ * 向指定帧采集帧作用域快照（带 CS_NOT_READY 单次重试，与主帧语义一致）。
+ *
+ * @param tabId 目标标签 ID
+ * @param frameId 目标帧 ID
+ * @returns 帧的响应；帧不可达（导航中/注入失败/无响应）返回 null 由调用方跳过
+ */
+async function captureFrameSnapshot(tabId: number, frameId: number): Promise<unknown> {
+  try {
+    const raw = await sendToContentScriptWithInjection(
+      tabId,
+      { type: 'SNAPSHOT', frameScope: true, timestamp: Date.now() },
+      1200,
+      frameId
+    )
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      (raw as { success?: boolean }).success === false &&
+      (raw as { error?: string }).error === 'CS_NOT_READY'
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, CS_NOT_READY_RETRY_DELAY_MS))
+      return await sendToContentScriptWithInjection(
+        tabId,
+        { type: 'SNAPSHOT', frameScope: true, timestamp: Date.now() },
+        0,
+        frameId
+      )
+    }
+    return raw
+  } catch {
+    return null
+  }
+}
+
 const BROWSER_TOOL_TO_MESSAGE: Record<string, string> = {
   browser_snapshot: 'SNAPSHOT',
   browser_find: 'FIND',
+  browser_list_images: 'LIST_IMAGES',
+  browser_evaluate: 'EVALUATE',
+  browser_read_region: 'READ_REGION',
   browser_click: 'CLICK',
   browser_type: 'TYPE',
   browser_select_option: 'SELECT',
   browser_hover: 'HOVER',
   browser_press_key: 'PRESS_KEY',
-  browser_navigate: 'NAVIGATE',
   browser_take_screenshot: 'SCREENSHOT',
   browser_check: 'CHECK',
   browser_uncheck: 'UNCHECK',
   browser_fill_form: 'FILL_FORM',
   browser_wait_for: 'WAIT_FOR',
-  browser_navigate_back: 'NAVIGATE_BACK',
-  browser_navigate_forward: 'NAVIGATE_FORWARD',
-  browser_reload: 'RELOAD',
+  browser_scroll: 'SCROLL',
+  browser_console_messages: 'GET_DIAGNOSTICS',
+  browser_network_requests: 'LIST_REQUESTS',
+}
+
+/**
+ * 发送消息到 content script 并处理 CS_NOT_READY 单次重试（主帧/帧通用）。
+ * 页面刚导航完成时 content script 可能已自动注入但 1s 就绪延迟未过（enabled 门禁回
+ * CS_NOT_READY）。导航 → 快照是 agent 最常见的第一步，等待就绪后重试一次，
+ * 不让任务在基础设施抖动上折戟（对标 Playwright actionability 的自动等待）。
+ *
+ * @param tabId 目标标签 ID
+ * @param message 消息体（含 type 等，重试时原样重发）
+ * @param frameId 可选目标帧 ID（跨域帧路由），缺省主帧路径
+ * @returns 最终响应
+ * @throws 注入失败（受限页）/重试仍失败时抛出，由调用方统一映射 CONTENT_SCRIPT_ERROR
+ */
+async function sendWithReadyRetry(
+  tabId: number,
+  message: unknown,
+  frameId?: number
+): Promise<unknown> {
+  const raw = await sendToContentScriptWithInjection(tabId, message, 1200, frameId)
+  if (
+    raw &&
+    typeof raw === 'object' &&
+    (raw as { success?: boolean }).success === false &&
+    (raw as { error?: string }).error === 'CS_NOT_READY'
+  ) {
+    await new Promise((resolve) => setTimeout(resolve, CS_NOT_READY_RETRY_DELAY_MS))
+    return await sendToContentScriptWithInjection(tabId, message, 0, frameId)
+  }
+  return raw
+}
+
+/** content script 的 SNAPSHOT 响应 data 结构（聚合用，宽松读取） */
+interface SnapshotData {
+  url?: string
+  title?: string
+  totalElements?: number
+  nodesText?: string
+  viewport?: { width: number; height: number }
+  recentDialogs?: unknown[]
+}
+
+/** 带前缀 ref、需按帧路由的操作工具集合（fill_form 走 fields 专判，不在此列） */
+const REF_ROUTED_TOOLS = new Set([
+  'browser_click',
+  'browser_type',
+  'browser_select_option',
+  'browser_hover',
+  'browser_check',
+  'browser_uncheck',
+  'browser_wait_for',
+])
+
+/**
+ * 解析 fill_form fields 的目标帧（docs/browser-capability-p0p1.md §4.3）。
+ * v1 限制：不支持跨帧混填——所有字段必须同帧（含全主帧），混跨返回 error 由调用方如实报错。
+ *
+ * @param fields AI 传入的字段列表（ref 可能带帧前缀）
+ * @returns { frameId: undefined, fields } 全主帧（fields 原样）；
+ *          { frameId: N, fields } 同一帧（fields 已剥前缀）；
+ *          { error } 跨帧混填
+ */
+function parseFillFormFrames(
+  fields: Array<{ ref: string; value: string }>
+): { frameId?: number; fields: Array<{ ref: string; value: string }> } | { error: string } {
+  const parsed = fields.map((field) => ({ field, ...parseFrameRef(field.ref) }))
+  const frameIds = new Set(parsed.filter((p) => p.frameId !== undefined).map((p) => p.frameId))
+  if (frameIds.size > 1 || (frameIds.size === 1 && parsed.some((p) => p.frameId === undefined))) {
+    return { error: 'fields 混跨多个帧（主帧/iframe），跨帧表单请逐字段用 browser_type' }
+  }
+  if (frameIds.size === 1) {
+    const frameId = frameIds.values().next().value as number
+    return { frameId, fields: parsed.map((p) => ({ ref: p.bareRef, value: p.field.value })) }
+  }
+  return { fields }
+}
+
+/**
+ * 给帧路由操作结果附带的快照 ref 加帧前缀（docs/browser-capability-p0p1.md §4.3）。
+ * 帧 content script 的操作后快照（sendActionResponse）只产出主帧格式 [ref=eN]
+ * （帧内自己的计数），不加前缀的话 AI 会把它当主帧 ref 复用，误点主帧同号元素。
+ *
+ * @param result 帧操作经 mapContentScriptResponse 映射后的结果（原地修改 result.snapshot）
+ * @param frameId 操作所在帧 ID
+ * @returns 原结果（nodesText 已加前缀）
+ */
+function prefixResultSnapshotRefs(result: ExecutionResult, frameId: number): ExecutionResult {
+  const data = result.result as { snapshot?: { nodesText?: string } } | undefined
+  if (data?.snapshot?.nodesText) {
+    data.snapshot.nodesText = data.snapshot.nodesText.replaceAll('[ref=e', `[ref=f${frameId}:e`)
+  }
+  return result
+}
+
+/**
+ * 聚合跨域 iframe 快照到主快照（docs/browser-capability-p0p1.md §4.2）。
+ * 逐帧采集 → 广告小帧过滤 → 帧内 ref 加 `f<N>:` 前缀 → 段落拼接并整体收口 8000 字符
+ * （SW 侧收口，避免触碰 sanitize 的 8000 截断产生突兀标记）。无合格帧时返回 null，
+ * 调用方沿用主帧原始响应（结构不变，向后兼容）。
+ *
+ * @param tabId 目标标签 ID
+ * @param mainData 主帧 SNAPSHOT 的 data
+ * @returns 聚合结果（含 iframes 元信息）；无帧聚合时 null
+ */
+async function aggregateIframeSnapshots(
+  tabId: number,
+  mainData: SnapshotData
+): Promise<{
+  nodesText: string
+  iframes: Array<{ frameId: number; url: string; truncated: boolean }>
+  totalElements: number
+} | null> {
+  if (!mainData.url) return null
+  const frames = await collectCaptureFrames(tabId, mainData.url)
+  if (frames.length === 0) return null
+
+  const sections: string[] = []
+  const iframes: Array<{ frameId: number; url: string; truncated: boolean }> = []
+  let totalElements = mainData.totalElements ?? 0
+  /** 已保留的合格帧数（视口过滤后才计入 MAX_CAPTURE_FRAMES，广告小帧不占坑） */
+  let keptFrames = 0
+  for (const frame of frames) {
+    if (keptFrames >= MAX_CAPTURE_FRAMES) break
+    const raw = await captureFrameSnapshot(tabId, frame.frameId)
+    const r = raw as { success?: boolean; data?: SnapshotData } | null
+    const data = r?.success ? r.data : undefined
+    if (!data?.nodesText) continue
+    // 广告/追踪小帧：内容为空或视口过小，不进快照
+    if (
+      data.viewport &&
+      (data.viewport.width < MIN_FRAME_WIDTH || data.viewport.height < MIN_FRAME_HEIGHT)
+    ) {
+      continue
+    }
+    if (data.nodesText.length === 0) continue
+    keptFrames++
+    const truncated = data.nodesText.length > MAX_FRAME_NODES_TEXT
+    const text = (
+      truncated ? data.nodesText.slice(0, MAX_FRAME_NODES_TEXT) + '…[本帧已截断]' : data.nodesText
+    ).replaceAll('[ref=e', `[ref=f${frame.frameId}:e`)
+    const dialogNote = data.recentDialogs?.length
+      ? `，自动关闭的对话框${data.recentDialogs.length}条`
+      : ''
+    sections.push(`\n--- iframe [ref=f${frame.frameId}] url=${frame.url}${dialogNote} ---\n${text}`)
+    iframes.push({ frameId: frame.frameId, url: frame.url, truncated })
+    totalElements += data.totalElements ?? 0
+  }
+  if (sections.length === 0) return null
+
+  const truncateNotice = '\n…[聚合快照已截断，可用 browser_find 精确检索]'
+  let nodesText = [mainData.nodesText ?? '', ...sections].join('\n')
+  if (nodesText.length > AGGREGATE_TEXT_BUDGET) {
+    // 提示计入预算：总长恰好等于预算，sanitize 按"超预算"判断不会二次截断切掉提示尾巴
+    nodesText = nodesText.slice(0, AGGREGATE_TEXT_BUDGET - truncateNotice.length) + truncateNotice
+  }
+  return { nodesText, iframes, totalElements }
+}
+
+/** chrome.debugger 协议版本（attach 的版本协商参数，Playwright/DevTools 同款 1.3） */
+const CDP_PROTOCOL_VERSION = '1.3'
+
+/**
+ * CDP 通道唯一放行的方法：Runtime.evaluate（只读求值）。
+ * 白名单写死而非透传，杜绝该通道被用于其它 CDP 域（Network/Cookies 等）。
+ */
+const CDP_EVALUATE_METHOD = 'Runtime.evaluate'
+
+/**
+ * CDP 降级求值（感知层数据读取通用化 L4B，docs/perception-data-read.md §5）：
+ * content script 的 new Function 受页面 CSP 管辖，严格 CSP 页返回 EVAL_CSP_BLOCKED。
+ * 本函数走 chrome.debugger attach → Runtime.evaluate → finally detach 的"闪现"链路，
+ * 调试黄条仅在调用期间短暂显示。安全模型：
+ * ① 求值前独立复查只读黑名单（与 content 通道共用 evaluate-guard）；
+ * ② sendCommand 仅放行 CDP_EVALUATE_METHOD 一个方法；
+ * ③ 表达式包 try/catch + JSON 序列化，成功形态与 content 通道一致（result.result）。
+ * 注意 Runtime.evaluate 在页面主世界求值（能读页面 JS 变量）——只读约束由黑名单 +
+ * 提示词约束 + script 原文对用户透明可见共同保障。
+ *
+ * @param script AI 生成的只读 JS 表达式
+ * @returns 成功时 result.result 为求值结果（message 附降级说明供用户知情）；
+ *          命中黑名单返回 READONLY_VIOLATION；CDP attach/求值失败返回
+ *          EVAL_DEBUGGER_FAILED（附改路建议，明示不要重试）
+ */
+async function cdpEvaluate(script: string): Promise<ExecutionResult> {
+  const violated = findEvaluateViolation(script)
+  if (violated) {
+    return {
+      success: false,
+      code: 'READONLY_VIOLATION',
+      message: swT('sw.evaluateReadonly', { rule: violated.source }),
+    }
+  }
+  const tabInfo = await getCurrentTab()
+  if (!tabInfo) {
+    return { success: false, code: 'TAB_NOT_FOUND', message: swT('sw.noActiveTab') }
+  }
+  const target = { tabId: tabInfo.tabId }
+  try {
+    await chrome.debugger.attach(target, CDP_PROTOCOL_VERSION)
+  } catch (e) {
+    // attach 失败：该页已被其它调试器/DevTools 占用，或不允许调试——闪现链路走不通
+    const reason = e instanceof Error ? e.message : String(e)
+    return {
+      success: false,
+      code: 'EVAL_DEBUGGER_FAILED',
+      message: swT('sw.evaluateDebuggerFailed', { reason }),
+      suggestion: swT('sw.evaluateFallbackSuggestion'),
+    }
+  }
+  try {
+    // 带标签的 JSON 信封：求值值包在 v 字段，异常包在 e 字段——脚本返回值本身
+    // 含任何键（如 __evaluateError）都不会与信封结构混淆；求值异常不抛协议错误
+    // 而是走 e 通道，与 content 通道的错误形态（EVALUATE_FAILED + message）对齐
+    const expression =
+      `(() => { try { const __v = (${script}); return JSON.stringify({ ok: 1, v: __v === undefined ? null : __v }); }` +
+      ` catch (__e) { return JSON.stringify({ ok: 0, e: String(__e) }); } })()`
+    const reply = (await chrome.debugger.sendCommand(target, CDP_EVALUATE_METHOD, {
+      expression,
+      returnByValue: true,
+    })) as { result?: { value?: unknown } } | null
+    const envelope = typeof reply?.result?.value === 'string' ? reply.result.value : ''
+    let parsed: { ok?: number; v?: unknown; e?: string }
+    try {
+      parsed = JSON.parse(envelope) as { ok?: number; v?: unknown; e?: string }
+    } catch {
+      // 协议层意外（信封不是字符串/不可解析）：按通道失败处理，不让坏数据混进结果
+      return {
+        success: false,
+        code: 'EVAL_DEBUGGER_FAILED',
+        message: swT('sw.evaluateDebuggerFailed', { reason: 'evaluate 返回了不可解析的结果' }),
+        suggestion: swT('sw.evaluateFallbackSuggestion'),
+      }
+    }
+    if (parsed.ok !== 1) {
+      return {
+        success: false,
+        code: 'EVALUATE_FAILED',
+        message: String(parsed.e ?? 'evaluate failed'),
+      }
+    }
+    return {
+      success: true,
+      result: { result: parsed.v === undefined ? null : parsed.v },
+      message: swT('sw.evaluateDebuggerFallback'),
+    }
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e)
+    return {
+      success: false,
+      code: 'EVAL_DEBUGGER_FAILED',
+      message: swT('sw.evaluateDebuggerFailed', { reason }),
+      suggestion: swT('sw.evaluateFallbackSuggestion'),
+    }
+  } finally {
+    // detach 兜底：求值抛错/超时也立即断开，调试黄条不滞留
+    try {
+      await chrome.debugger.detach(target)
+    } catch {
+      // 已断开（或 attach 后被外部抢先断开）时忽略
+    }
+  }
+}
+
+/** SW 侧直接执行的导航动作（不经 content script，docs/perception-data-read.md §12） */
+type NavigateAction =
+  { kind: 'navigate'; url: string } | { kind: 'reload' } | { kind: 'back' } | { kind: 'forward' }
+
+/**
+ * SW 侧直接导航：chrome.tabs.update/reload/goBack，触发即返回成功（与旧 content
+ * 侧"触发即响应"时序一致；导航后下一步快照由 CS_NOT_READY 就绪重试兜住加载窗口）。
+ * 不依赖 content script：扩展重载后旧标签页的 content script 失联时，刷新/导航
+ * 仍是 AI 的自愈手段；且响应不会被页面销毁吞掉（真机事件修复，
+ * docs/perception-data-read.md §12）。tabs.update 由 Chrome 拒绝 javascript: 等
+ * 危险 scheme，比旧 content 侧 location.href 赋值更安全。
+ *
+ * @param tabId 目标标签 ID（作用于主帧）
+ * @param action 导航动作：navigate 跳转指定 URL / reload 刷新 / back・forward 历史导航
+ * @returns 成功返回 { url } / { reloaded: true } / { direction }；
+ *          Chrome 拒绝的非法或危险 URL、API 异常返回 NAVIGATE_FAILED + 原始原因
+ */
+async function browserNavigateDirect(
+  tabId: number,
+  action: NavigateAction
+): Promise<ExecutionResult> {
+  try {
+    if (action.kind === 'navigate') {
+      await chrome.tabs.update(tabId, { url: action.url })
+      return { success: true, result: { url: action.url } }
+    }
+    if (action.kind === 'reload') {
+      await chrome.tabs.reload(tabId)
+      return { success: true, result: { reloaded: true } }
+    }
+    await chrome.tabs.goBack(tabId)
+    return { success: true, result: { direction: action.kind } }
+  } catch (e) {
+    const reason = e instanceof Error ? e.message : String(e)
+    return {
+      success: false,
+      code: 'NAVIGATE_FAILED',
+      message: swT('sw.navigateFailed', { reason }),
+    }
+  }
 }
 
 async function executeBrowserTool(
@@ -2673,6 +3417,34 @@ async function executeBrowserTool(
   // 截图：按 mode 分流，visible 走 SW 直接截，full/area 由 takeScreenshot 内部转发到 content script
   if (toolName === 'browser_take_screenshot') {
     return await takeScreenshot(args)
+  }
+
+  // ── 导航类：SW 直操 chrome.tabs，不经 content script（真机事件修复，docs/perception-data-read.md §12）──
+  // 必须在 BROWSER_TOOL_TO_MESSAGE 查表前分流：这四个工具已不在消息映射里，
+  // content script 失联时它们是 AI 仅存的自愈手段
+  if (
+    toolName === 'browser_navigate' ||
+    toolName === 'browser_reload' ||
+    toolName === 'browser_navigate_back' ||
+    toolName === 'browser_navigate_forward'
+  ) {
+    const tabInfo = await getCurrentTab()
+    if (!tabInfo) {
+      return { success: false, code: 'TAB_NOT_FOUND', message: swT('sw.noActiveTab') }
+    }
+    if (toolName === 'browser_navigate') {
+      const url = typeof args.url === 'string' ? args.url.trim() : ''
+      if (!url) {
+        return { success: false, code: 'INVALID_PARAMS', message: swT('sw.navigateUrlRequired') }
+      }
+      return await browserNavigateDirect(tabInfo.tabId, { kind: 'navigate', url })
+    }
+    return await browserNavigateDirect(
+      tabInfo.tabId,
+      toolName === 'browser_reload'
+        ? { kind: 'reload' }
+        : { kind: toolName === 'browser_navigate_back' ? 'back' : 'forward' }
+    )
   }
 
   const message = BROWSER_TOOL_TO_MESSAGE[toolName]
@@ -2690,21 +3462,202 @@ async function executeBrowserTool(
   }
 
   try {
-    // 接收端不存在（扩展重载后旧页面）时兜底注入并重试；等 1200ms 让 content script 的 enabled 就绪
-    const response = await sendToContentScriptWithInjection(
-      tabInfo.tabId,
-      {
+    // ── 快照：主帧采集后聚合跨域 iframe 段（无合格帧时结构与现状完全一致）──
+    if (toolName === 'browser_snapshot') {
+      const raw = await sendWithReadyRetry(tabInfo.tabId, {
         type: message,
         ...args,
+        frameScope: undefined, // SW→帧 的内部标记，防 AI 幻觉参数透传误关主帧同源 iframe 遍历
         timestamp: Date.now(),
-      },
-      1200
-    )
-    return mapContentScriptResponse(response)
+      })
+      const r = raw as { success?: boolean; data?: SnapshotData } | null
+      if (!r?.success || !r.data) {
+        return mapContentScriptResponse(raw)
+      }
+      const merged = await aggregateIframeSnapshots(tabInfo.tabId, r.data)
+      if (!merged) {
+        return mapContentScriptResponse(raw)
+      }
+      return {
+        success: true,
+        result: {
+          ...r.data,
+          nodesText: merged.nodesText,
+          totalElements: merged.totalElements,
+          iframes: merged.iframes,
+        },
+      }
+    }
+
+    // ── 查找：主帧结果 + 跨域帧逐帧检索（帧内 ref 加前缀）──
+    if (toolName === 'browser_find' && typeof args.query === 'string') {
+      const raw = await sendWithReadyRetry(tabInfo.tabId, {
+        type: message,
+        ...args,
+        frameScope: undefined, // SW→帧 的内部标记，防 AI 幻觉参数透传误改主帧扫描范围
+        timestamp: Date.now(),
+      })
+      const r = raw as {
+        success?: boolean
+        data?: {
+          url?: string
+          query: string
+          role?: string
+          roleRelaxed: boolean
+          count: number
+          truncated: boolean
+          matches: string
+        }
+      } | null
+      if (!r?.success || !r.data) {
+        return mapContentScriptResponse(raw)
+      }
+      const mainData = r.data
+      const frames = mainData.url ? await collectCaptureFrames(tabInfo.tabId, mainData.url) : []
+      const parts: string[] = [mainData.matches]
+      let count = mainData.count
+      /** 已用字符预算（含 join 分隔符，最终 join 总长与之相等，收口不再触发 sanitize 截断） */
+      let usedBudget = mainData.matches.length
+      /** 可用额度 = 总预算 - 截断说明 - 说明前的 1 个 join 分隔符（保证最终总长 ≤ 预算） */
+      const effectiveBudget = AGGREGATE_TEXT_BUDGET - FIND_CUT_NOTE.length - 1
+      let budgetExhausted = false
+      const iframes: Array<{ frameId: number; matched: number }> = []
+      for (const frame of frames) {
+        if (usedBudget >= effectiveBudget) {
+          budgetExhausted = true
+          break
+        }
+        try {
+          const frameRaw = await sendWithReadyRetry(
+            tabInfo.tabId,
+            {
+              type: 'FIND',
+              query: args.query,
+              role: args.role,
+              frameScope: true,
+              timestamp: Date.now(),
+            },
+            frame.frameId
+          )
+          const fr = frameRaw as {
+            success?: boolean
+            data?: { count: number; matches: string }
+          } | null
+          if (!fr?.success || !fr.data?.count) continue
+          const prefixed = fr.data.matches
+            .slice(0, MAX_FRAME_NODES_TEXT)
+            .replaceAll('[ref=e', `[ref=f${frame.frameId}:e`)
+          const header = `\n--- iframe [ref=f${frame.frameId}] 命中 ${fr.data.count} ---\n`
+          const remaining = effectiveBudget - usedBudget - header.length - 1
+          if (remaining <= 0) {
+            budgetExhausted = true
+            break
+          }
+          const text = prefixed.slice(0, remaining)
+          parts.push(header + text)
+          usedBudget += header.length + text.length + 1
+          count += fr.data.count
+          iframes.push({ frameId: frame.frameId, matched: fr.data.count })
+          if (prefixed.length > text.length) {
+            budgetExhausted = true // 本帧命中被预算截断，不再探测后续帧
+            break
+          }
+        } catch {
+          // 帧不可达（导航中）跳过，主帧结果不受影响
+        }
+      }
+      if (iframes.length === 0) {
+        return mapContentScriptResponse(raw)
+      }
+      if (budgetExhausted) {
+        parts.push(FIND_CUT_NOTE)
+      }
+      return {
+        success: true,
+        result: { ...mainData, count, matches: parts.join('\n'), iframeMatches: iframes },
+      }
+    }
+
+    // ── evaluate：content 求值优先（零横幅）；严格 CSP 页降级 CDP 闪现求值（docs/perception-data-read.md §5）──
+    if (toolName === 'browser_evaluate' && typeof args.script === 'string') {
+      const raw = await sendWithReadyRetry(tabInfo.tabId, {
+        type: message,
+        script: args.script,
+        timestamp: Date.now(),
+      })
+      const mapped = mapContentScriptResponse(raw)
+      if (mapped.success === false && mapped.code === 'EVAL_CSP_BLOCKED') {
+        return await cdpEvaluate(args.script)
+      }
+      return mapped
+    }
+
+    // ── fill_form：fields 同帧判定 + 帧路由 ──
+    if (toolName === 'browser_fill_form' && Array.isArray(args.fields)) {
+      const parsed = parseFillFormFrames(args.fields as Array<{ ref: string; value: string }>)
+      if ('error' in parsed) {
+        return { success: false, code: 'FRAME_MISMATCH', message: parsed.error }
+      }
+      if (parsed.frameId !== undefined) {
+        try {
+          const frameRaw = await sendWithReadyRetry(
+            tabInfo.tabId,
+            { type: message, fields: parsed.fields, timestamp: Date.now() },
+            parsed.frameId
+          )
+          // 帧内操作后快照的 ref 是帧内计数，加帧前缀防止 AI 当主帧 ref 误用
+          return prefixResultSnapshotRefs(mapContentScriptResponse(frameRaw), parsed.frameId)
+        } catch {
+          // 帧不可达（随页面跳转销毁/注入失败）：ref 过期的正确动作是重新快照
+          return {
+            success: false,
+            code: 'ELEMENT_NOT_FOUND',
+            message: `表单所在帧 [ref=f${parsed.frameId}] 已不可达（页面可能已跳转），请重新快照定位`,
+            suggestion: 'RESCAN',
+          }
+        }
+      }
+    }
+
+    // ── 帧路由：ref 带 f<N>: 前缀的操作转发到对应帧（剥前缀后按帧内主帧格式定位）──
+    if (REF_ROUTED_TOOLS.has(toolName) && typeof args.ref === 'string') {
+      const parsed = parseFrameRef(args.ref)
+      if (parsed.frameId !== undefined) {
+        try {
+          const frameRaw = await sendWithReadyRetry(
+            tabInfo.tabId,
+            { type: message, ...args, ref: parsed.bareRef, timestamp: Date.now() },
+            parsed.frameId
+          )
+          // 帧内操作后快照的 ref 是帧内计数，加帧前缀防止 AI 当主帧 ref 误用
+          return prefixResultSnapshotRefs(mapContentScriptResponse(frameRaw), parsed.frameId)
+        } catch {
+          // 帧不可达（随页面跳转销毁/注入失败）：ref 过期的正确动作是重新快照
+          return {
+            success: false,
+            code: 'ELEMENT_NOT_FOUND',
+            message: `元素所在帧 [ref=f${parsed.frameId}] 已不可达（页面可能已跳转），请重新快照定位`,
+            suggestion: 'RESCAN',
+          }
+        }
+      }
+    }
+
+    // ── 默认：主帧路径（保持既有语义）──
+    const raw = await sendWithReadyRetry(tabInfo.tabId, {
+      type: message,
+      ...args,
+      timestamp: Date.now(),
+    })
+    return mapContentScriptResponse(raw)
   } catch (error) {
     // 受限页（chrome:// 等）注入失败 vs 注入后仍无响应，提示不同动作
     const isRestricted = error instanceof Error && error.message === 'INJECTION_FAILED'
+    // 原始错误透传进 detail.cause + SW console（用户可见 message 保持 i18n 文案不变），
+    // 真机排查"未响应"类问题不再只有笼统文案
+    console.error('[SW] browser 工具执行失败:', toolName, error)
     return {
+      detail: { cause: error instanceof Error ? error.message : String(error) },
       success: false,
       code: 'CONTENT_SCRIPT_ERROR',
       message: isRestricted ? swT('sw.injectBlockedPage') : swT('sw.csNotResponding'),
