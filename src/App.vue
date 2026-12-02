@@ -61,6 +61,8 @@
       class="settings-drawer"
     >
       <template #header>
+        <!-- bottom-sheet 惯例的 grabber 拖动条：纯装饰，暗示可下滑关闭 -->
+        <div class="drawer-grabber"></div>
         <div class="drawer-nav">
           <div v-if="settingsPage !== 'home'" class="back-btn" @click="settingsPage = 'home'">
             <ChevronLeft :size="14" />
@@ -86,8 +88,8 @@
         </div>
       </template>
 
-      <!-- 首页 -->
-      <div v-if="settingsPage === 'home'">
+      <!-- 首页（分组卡片容器：docs/settings-drawer-style-polish.md §2） -->
+      <div v-if="settingsPage === 'home'" class="settings-group">
         <div class="settings-cell" @click="settingsPage = 'models'">
           <div class="cell-content">
             <span class="cell-title">{{ t('app.models') }}</span>
@@ -102,7 +104,8 @@
           <el-select
             :model-value="locale"
             size="small"
-            style="width: 130px"
+            class="lang-select"
+            popper-class="settings-select-dropdown"
             @change="handleLocaleChange"
           >
             <el-option v-for="l in LOCALES" :key="l.code" :value="l.code" :label="l.label" />
@@ -175,6 +178,7 @@
           <el-select
             v-model="newModel.provider"
             :placeholder="t('app.selectProvider')"
+            popper-class="settings-select-dropdown"
             style="width: 100%"
           >
             <el-option value="openai" :label="t('app.providerOpenai')" />
@@ -218,7 +222,11 @@
           <el-input v-model="editingModel!.name" :placeholder="t('app.namePlaceholder')" />
         </el-form-item>
         <el-form-item :label="t('app.provider')">
-          <el-select v-model="editingModel!.provider" style="width: 100%">
+          <el-select
+            v-model="editingModel!.provider"
+            popper-class="settings-select-dropdown"
+            style="width: 100%"
+          >
             <el-option value="openai" :label="t('app.providerOpenai')" />
             <el-option value="anthropic" :label="t('app.providerAnthropic')" />
             <el-option value="gemini-nano" :label="t('app.providerNano')" />
@@ -702,10 +710,30 @@ body {
   flex-direction: column;
 }
 
-/* 设置抽屉 */
+/* 设置抽屉：bottom-sheet 形态（顶部圆角 + grabber，docs/settings-drawer-style-polish.md） */
+.el-drawer.settings-drawer {
+  background: var(--app-bg-card);
+  border-radius: 16px 16px 0 0;
+  border-top: 1px solid var(--app-border);
+}
+
+/* 抽屉 body 水平内距收零，由各组（settings-group / model-list / about）自理 */
+.el-drawer.settings-drawer .el-drawer__body {
+  padding: 8px 0 16px;
+}
+
 .el-drawer__header {
   margin-bottom: 0 !important;
   padding-bottom: 0;
+}
+
+/* grabber 拖动条：纯装饰，提示可下滑关闭 */
+.drawer-grabber {
+  width: 36px;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--app-border);
+  margin: 0 auto 10px;
 }
 
 .drawer-nav {
@@ -744,23 +772,27 @@ body {
   color: var(--app-text-primary);
 }
 
-/* 设置 Cell */
+/* 设置分组卡片容器：行间距 + 水平内距（body 内距已收零） */
+.settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 4px 12px 8px;
+}
+
+/* 设置 Cell：圆角卡片行，hover 用背景高亮（替代旧 opacity 整体变灰） */
 .settings-cell {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--app-border-light);
+  padding: 13px 14px;
+  border-radius: 10px;
   cursor: pointer;
-  transition: opacity 0.15s ease;
-}
-
-.settings-cell:last-child {
-  border-bottom: none;
+  transition: background 0.15s ease;
 }
 
 .settings-cell:hover {
-  opacity: 0.7;
+  background: var(--app-picker-item-hover);
 }
 
 .cell-content {
@@ -783,10 +815,63 @@ body {
   color: var(--app-text-muted);
 }
 
-/* 模型列表 */
+/* ── 语言下拉框：组件级覆盖 EP CSS 变量（官方推荐方式）；accent 走全局紫主色
+   （theme.css 已把 --el-color-primary 换成气泡同款 #8b5cf6） ── */
+.lang-select {
+  --el-fill-color-blank: var(--app-bg-input);
+  --el-border-color: var(--app-border-input);
+  --el-border-color-hover: var(--el-color-primary);
+  --el-text-color-regular: var(--app-text-primary);
+  --el-text-color-placeholder: var(--app-text-placeholder);
+  width: 140px;
+}
+
+.lang-select .el-select__wrapper {
+  border-radius: 8px;
+  min-height: 30px;
+}
+
+/* ── 下拉弹层（popper-class 挂 body，html.dark 变量仍生效；设置域内三个下拉共用） ── */
+.settings-select-dropdown.el-popper {
+  --el-bg-color-overlay: var(--app-bg-picker);
+  --el-border-color-light: var(--app-border-picker);
+  --el-border-color-light-l: var(--app-border-picker);
+  --el-text-color-regular: var(--app-text-secondary);
+  border-radius: 10px;
+  border: 1px solid var(--app-border-picker);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
+}
+
+/* 小箭头与弹层圆角/内边距不搭，隐藏 */
+.settings-select-dropdown .el-popper__arrow {
+  display: none;
+}
+
+/* 选项：内缩成独立圆角条，悬浮背景高亮、选中 accent + 半粗 */
+.settings-select-dropdown .el-select-dropdown__item {
+  height: 30px;
+  line-height: 30px;
+  margin: 2px 6px;
+  padding: 0 10px;
+  border-radius: 6px;
+  color: var(--app-text-secondary);
+}
+
+.settings-select-dropdown .el-select-dropdown__item.is-hovering {
+  background: var(--app-picker-item-hover);
+  color: var(--app-text-primary);
+}
+
+.settings-select-dropdown .el-select-dropdown__item.is-selected {
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+
+/* 模型列表（body 内距收零后自补水平距） */
 .model-list {
   display: flex;
   flex-direction: column;
+  padding: 0 20px;
 }
 
 .model-item {
@@ -836,10 +921,10 @@ body {
   padding: 40px 0;
 }
 
-/* 关于页面 */
+/* 关于页面（body 内距收零后自补水平距） */
 .about-content {
   text-align: center;
-  padding: 20px 0;
+  padding: 20px;
 }
 
 .about-content h3 {

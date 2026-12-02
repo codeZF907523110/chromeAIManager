@@ -4,9 +4,11 @@
  * 把 messageLog 切成 bubble / block 两种渲染单元，交给 MessageList 渲染。
  * 仅在渲染层做分组，不修改 MessageLog 类型、不修改 useAIEngine。
  *
- * 块识别策略：从 messageLog 任意位置开始，向后收集所有「连续的 task system 消息」
- * 作为一个 block。非 task system 消息（ai / user / 块外独立 system）作为 bubble
- * 独立渲染。
+ * 块识别策略（docs/task-block-metadata-grouping.md）：按**元数据**分组——
+ * agentLoop 进行中的 system 消息由 addMessage 盖上 loopId，渲染层把「连续且同
+ * loopId」的 system 消息合并为一个 block，块 id 用任务 ID（稳定，裁剪/删除不错位）。
+ * 无 loopId 的旧消息（IndexedDB 历史记录）回退到 legacy 中文前缀匹配 + 位置 id。
+ * 非 task system 消息（ai / user / 块外独立 system）作为 bubble 独立渲染。
  *
  * 展开/收起规则：
  *   - 默认全部收起。
@@ -89,27 +91,39 @@ export function useTaskBlocks(
     let i = 0
     while (i < list.length) {
       const msg = list[i]
-      const isBlockStart = msg.type === 'system' && isTaskSystemMessage(msg.text.markdown)
-      if (!isBlockStart) {
+      // 块起点判定：优先 loopId 元数据（新消息）；无 loopId 的旧消息回退 legacy 前缀匹配
+      const loopId = msg.type === 'system' ? msg.loopId : undefined
+      const isLegacyStart =
+        loopId === undefined && msg.type === 'system' && isTaskSystemMessage(msg.text.markdown)
+      if (loopId === undefined && !isLegacyStart) {
         out.push({ kind: 'bubble', msg, index: i })
         i++
         continue
       }
-      // 收集从 i 起连续匹配的 task system 消息
+      /**
+       * 后续消息是否与块首同属一块：
+       * - 新路径：system 且 loopId 完全相同（无标记的旧消息会打断块）；
+       * - legacy 路径：无 loopId 且前缀命中（带标记的新消息会打断块，两条路径互不吞并）。
+       */
+      const isMember = (m: MessageLog): boolean => {
+        if (m.type !== 'system') return false
+        return loopId !== undefined
+          ? m.loopId === loopId
+          : m.loopId === undefined && isTaskSystemMessage(m.text.markdown)
+      }
+      // 收集从 i 起的连续块成员
       const start = i
       const blockMsgs: MessageLog[] = [msg]
       const blockIdx: number[] = [i]
       let j = i + 1
-      while (
-        j < list.length &&
-        list[j].type === 'system' &&
-        isTaskSystemMessage(list[j].text.markdown)
-      ) {
+      while (j < list.length && isMember(list[j])) {
         blockMsgs.push(list[j])
         blockIdx.push(j)
         j++
       }
-      const blockId = `block-${start}-${blockMsgs.length}`
+      // 新路径块 id 用任务 ID（稳定）；legacy 块沿用位置 id（与旧持久化偏好兼容）
+      const blockId =
+        loopId !== undefined ? `block-${loopId}` : `block-${start}-${blockMsgs.length}`
       // 非最后一个块：默认收起（除非用户手动 toggle 过）
       const manual = manualExpanded[blockId]
       const expanded = manual !== undefined ? manual : false

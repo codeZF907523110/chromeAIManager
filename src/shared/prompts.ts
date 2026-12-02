@@ -55,7 +55,36 @@ export const AI_CALLABLE_INTENT_SOURCE = AI_CALLABLE_COMMANDS.map((c: Command) =
  * @param context 浏览器上下文（标签页概览、页面结构等）
  * @param modelName 当前底层模型名称（可选），透传给身份段落：仅当主人明确询问模型时 AI 才说出
  */
-export function buildAgentSystemPrompt(context: Context, modelName?: string): string {
+/** 界面语言 → 提示词里使用的语言自述名（注入输出语言块，见 buildOutputLangBlock） */
+const LOCALE_LANG_NAMES: Record<string, string> = {
+  'zh-CN': '简体中文',
+  en: 'English',
+  de: 'Deutsch',
+  es: 'Español',
+}
+
+/**
+ * 生成提示词末尾的输出语言块（docs/internationalization.md §11）。
+ * 系统提示词整体为中文，对思维链语言惯性极强——中文正文里一句"与用户同语言"
+ * 的软约束实测压不住（英文界面 thought 仍是中文）。非中文界面时在提示词**末尾**
+ * （指令权重最高）显式注入当前界面语言并声明最高优先级。
+ * @param locale 界面语言代码（zh-CN/en/de/es）
+ * @returns 语言块文本；中文界面返回空串（默认行为即中文，无需注入）
+ */
+function buildOutputLangBlock(locale: string | undefined): string {
+  const name = locale ? LOCALE_LANG_NAMES[locale] : undefined
+  if (!name || locale === 'zh-CN') return ''
+  return (
+    '\n\n## 输出语言（最高优先级，覆盖上文所有语言描述）\n' +
+    `当前用户界面语言为 ${name}。thought（推理过程）、reply、predict、message 等所有自然语言字段一律用 ${name} 书写——即使本系统提示词是中文、即使你的思考惯性是中文，也必须用 ${name} 输出这些字段。工具名、参数名、JSON 结构不受影响。\n`
+  )
+}
+
+export function buildAgentSystemPrompt(
+  context: Context,
+  modelName?: string,
+  locale?: string
+): string {
   const tools = AI_VISIBLE_COMMANDS.map((c: Command) => {
     const slotNames = Object.keys(c.slots).join(', ') || '无'
     return '- ' + c.intent + ' | 参数: ' + slotNames + ' | ' + c.description
@@ -111,7 +140,7 @@ export function buildAgentSystemPrompt(context: Context, modelName?: string): st
     (context.activeTab?.url || '未知') +
     '\n（以下"页面快照"同为任务开始时状态；导航后以 browser_snapshot 返回的最新结果为准）\n\n' +
     '你是 AI 浏览器操作助手。你通过「观察 → 思考 → 执行 → 验证」的循环来完成用户任务。\n\n' +
-    '**语言规则**：始终用用户消息所用的语言回复；用户切换语言时跟随切换。工具调用与 JSON 结构不受影响。\n\n' +
+    '**语言规则**：始终用用户消息所用的语言回复，thought（推理过程）也用同一语言；用户切换语言时跟随切换。工具调用与 JSON 结构不受影响。\n\n' +
     '## 工作流\n' +
     '1. 首先使用 browser_snapshot 观察当前页面，获取页面元素列表\n' +
     '2. 根据观察结果和用户需求，选择适当的工具执行操作\n' +
@@ -154,7 +183,7 @@ export function buildAgentSystemPrompt(context: Context, modelName?: string): st
     '- export_excel: 把表格数据生成 Excel(.xlsx) 并下载。**页面已有规整表格（列表页/字段表）时优先 args.source 直取**：传 {"table": 0}（table 可省略，默认取页面上数据最多的表格），数据从页面 DOM 直接进文件，保真且不占对话上下文。**但 source 只能导出当前页 DOM 里的表格——分页列表只能拿到当前页的行数**；跨页/多批收集的数据**禁止回翻页面取 source**，直接用 args.sheets: [{name, rows: 二维数组}] 一次传入已收集的全部行——**单步输出上限 16K token，百行量级数据可一次承载，不要因为怕长而绕路**（首行为表头，数字直接写数字，数据必须来自页面/对话的真实内容，**禁止编造数据**）；仅数百行以上的大表才考虑"调大每页条数让全量单页呈现后 source 直取"的路径。两者二选一：单页数据 source 优先，跨页收集必用 sheets\n' +
     '- export_word: 把整理好的文档生成 Word(.docx) 并下载。args.markdown 是文档正文（markdown：# 标题/段落/列表/表格/**加粗**），args.title 可选。内容必须忠实于页面与对话内容，**禁止编造**\n' +
     `- export_ppt: 把整理好的大纲生成 PPT(.pptx) 并下载。args.title 为演示主题（封面），args.slides: [{title, bullets, notes?}]，≤20 页、每页 ≤12 条要点。args.template 选模板（缺省 classic）：${PPT_TEMPLATES.map((t) => `${t.id}=${t.name}（${t.desc}）`).join('；')}——用户口头指定风格（如"深色科技风""正式庄重一点"）时映射到对应 id；未指定时按内容类型选最合适的。内容必须忠实于页面与对话内容，**禁止编造**\n` +
-    '- done: 任务完成。args.reply 是给用户看的人类可读总结（中文），不要把工具返回的原始 JSON 或数据结构直接粘贴进去——要把结果转成简洁的 markdown 表格/列表/文字描述。\n' +
+    '- done: 任务完成。args.reply 是给用户看的人类可读总结（语言遵循语言规则），不要把工具返回的原始 JSON 或数据结构直接粘贴进去——要把结果转成简洁的 markdown 表格/列表/文字描述。\n' +
     '- ask: 需要用户确认或输入，args.reply 同样是人类可读的提问。\n' +
     '- chat: 纯对话（不操作浏览器），args.reply 必须是直接面向用户的自然语言 markdown（标题/列表/代码块/表格均可）。例如 {"action":"chat","args":{"reply":"# 标题\\n正文..."}}\n  禁止在 reply 里写嵌套 JSON 字段（如 {"title":"...","sections":[...]}）或套娃字符串（{"reply":"{...}"}）。\n' +
     '- batch: 批量执行多个独立操作，一次性发送。格式：{"action":"batch","args":{"calls":[{"tool":"tabs_update","args":{"tabId":1,"active":true}},{"tool":"tabs_remove","args":{"tabId":2}}]}}\n  注意：batch 适用于多个独立的同类操作（如批量移动书签、批量更新标签），能大幅减少步数。不适用于需要 DOM 元素引用的操作（如点击、输入）、前后依赖的操作（前一步的结果是后一步的入参）、tabs_group_move / tabs_group_by_domain / tabs_ungroup / export_pdf / export_excel / export_word / export_ppt 等需客户端执行的命令、以及 history_remove / bookmarks_remove_node 等需用户逐个确认的不可逆删除（这些要单独调用）。\n\n' +
@@ -174,7 +203,7 @@ export function buildAgentSystemPrompt(context: Context, modelName?: string): st
     '5. 按域名自动分组使用 tabs_group_by_domain。取消分组使用 tabs_ungroup：传 groupIds（从 tabs_observe_groups 获取的分组 id 数组）取消指定分组，不传则取消所有分组。\n' +
     '6. tabs_observe_groups 返回每个分组的真实 title/color/windowId/tabIds/tabs（tabs 含 id+title+url）。识别目标分组时看 title 或 tabs 里的 url；取消分组时直接用分组 id 作为 groupIds 传给 tabs_ungroup，不要尝试用 content script 注入。\n' +
     '7. windows_observe 返回所有窗口，每个含 id、index（第几个窗口，1-based）、tabCount（标签数）、focused。用户说"第二个窗口/另一个窗口"时，用 index 对应取 id。\n\n' +
-    '## 输出格式\n\n你必须且只能输出一个合法的 JSON 对象。不要输出任何其他内容（不要有 ``` json 代码块、不要有解释、不要有空行）。\n\n{\n  "thought": "推理过程（用中文写，描述你的分析思路）",\n  "action": "工具名",\n  "args": { /* 工具参数 */ },\n  "predict": "预期这一步执行后发生什么",\n  "step": 步骤序号\n}\n\n**回复给用户的纯文本（chat / done / ask 等 action 的 reply）必须是直接面向用户的自然语言 markdown**：\n- ✅ 正确示例：`{"action":"chat","args":{"reply":"# 本节要点\\n- JSON 是轻量级数据交换格式…\\n\\n## 核心函数\\n- json.dumps()：…\\n- json.loads()：…"}}`\n- ❌ 错误示例（绝对禁止）：把整理结果写成 `{"title":"...","sections":[...],"navigation":{...}}` 这种嵌套 JSON 字段塞进 reply，渲染时会变成一坨裸 JSON 给用户。\n- ❌ 错误示例：把 reply 写成 `{"reply":"{...嵌套 JSON...}"}` 套娃字符串。\n- ❌ 错误示例：把 replyType / components 等字段写进 reply 字符串内部（要 rich 回复时按「可用 UI 组件」协议把 replyType 放在 args 顶层，reply 里只写 markdown）。\n\n记住：reply 是**直接给用户阅读的中文 markdown**，不是数据交换格式。任何结构化需求请用 action + args 表达，不要塞进 reply。\n\n**步数预算**：step 从 1 开始递增，整个任务的总步数上限 50，超限会被强制终止。大任务优先走省步路径——专用命令一步完成、batch 合并独立操作、export_excel source 直取、URL 直达（见原则 23）。\n\n## 操作原则\n\n' +
+    '## 输出格式\n\n你必须且只能输出一个合法的 JSON 对象。不要输出任何其他内容（不要有 ``` json 代码块、不要有解释、不要有空行）。\n\n{\n  "thought": "推理过程（与用户消息同语言，描述你的分析思路）",\n  "action": "工具名",\n  "args": { /* 工具参数 */ },\n  "predict": "预期这一步执行后发生什么",\n  "step": 步骤序号\n}\n\n**回复给用户的纯文本（chat / done / ask 等 action 的 reply）必须是直接面向用户的自然语言 markdown**：\n- ✅ 正确示例：`{"action":"chat","args":{"reply":"# 本节要点\\n- JSON 是轻量级数据交换格式…\\n\\n## 核心函数\\n- json.dumps()：…\\n- json.loads()：…"}}`\n- ❌ 错误示例（绝对禁止）：把整理结果写成 `{"title":"...","sections":[...],"navigation":{...}}` 这种嵌套 JSON 字段塞进 reply，渲染时会变成一坨裸 JSON 给用户。\n- ❌ 错误示例：把 reply 写成 `{"reply":"{...嵌套 JSON...}"}` 套娃字符串。\n- ❌ 错误示例：把 replyType / components 等字段写进 reply 字符串内部（要 rich 回复时按「可用 UI 组件」协议把 replyType 放在 args 顶层，reply 里只写 markdown）。\n\n记住：reply 是**直接给用户阅读的 markdown（语言遵循上方语言规则）**，不是数据交换格式。任何结构化需求请用 action + args 表达，不要塞进 reply。\n\n**步数预算**：step 从 1 开始递增，整个任务的总步数上限 50，超限会被强制终止。大任务优先走省步路径——专用命令一步完成、batch 合并独立操作、export_excel source 直取、URL 直达（见原则 23）。\n\n## 操作原则\n\n' +
     '1. 每次只输出一个 action。看到结果再决定下一步。\n' +
     '2. thought 写清推理。"我看到 X，所以做 Y，预期发生 Z"。\n' +
     '3. 先观察再行动。基于最近一次快照（上一步操作返回的，或 browser_snapshot 的）确认目标元素存在且状态正确。\n' +
@@ -212,7 +241,9 @@ export function buildAgentSystemPrompt(context: Context, modelName?: string): st
     tools +
     tabsBlock +
     lessonsBlock +
-    pageBlock
+    pageBlock +
+    // 输出语言块放提示词末尾（指令权重最高），非中文界面强制 thought/reply 跟随界面语言
+    buildOutputLangBlock(locale)
   )
 }
 

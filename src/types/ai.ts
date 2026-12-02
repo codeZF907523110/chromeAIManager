@@ -25,6 +25,12 @@ export interface MessageLog {
   id?: string
   /** 时间戳，用于排序与历史上限裁剪；默认 Date.now()。 */
   createdAt?: number
+  /**
+   * 产生该消息的任务 ID（agentLoop 进行中由 addMessage 为 system 消息自动盖上）。
+   * 渲染层用它做【本次任务】块分组（docs/task-block-metadata-grouping.md），
+   * 替代旧的中文前缀文本匹配；历史旧消息缺此字段，走 legacy 前缀兼容。
+   */
+  loopId?: string
   image?: string // base64 data URL for screenshots
   video?: string // base64 data URL for video preview
   recordingFile?: { url: string; name: string; size?: number; preview?: string } // recording download card

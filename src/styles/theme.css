@@ -72,6 +72,45 @@ body {
   color: var(--app-text-primary);
 }
 
+/* ── Element Plus 全局主题：用户气泡同款蓝紫（docs/settings-drawer-style-polish.md §5） ──
+   主色 #8b5cf6（气泡渐变 135deg #6366f1→#8b5cf6 尾色）+ EP 惯例的 light/dark 变体。
+   html.dark 必须单独覆盖：EP 内置暗色变量（html.dark 选择器）优先级高于裸 :root。 */
+:root {
+  --el-color-primary: #8b5cf6;
+  --el-color-primary-light-3: #ae8df9;
+  --el-color-primary-light-5: #c5adfa;
+  --el-color-primary-light-7: #dccefc;
+  --el-color-primary-light-8: #e8defd;
+  --el-color-primary-light-9: #f3effe;
+  --el-color-primary-dark-2: #6f4ac5;
+}
+
+html.dark {
+  --el-color-primary: #8b5cf6;
+  /* 暗色下 light-N 与黑混（EP dark css-vars 惯例），避免悬停态发亮刺眼 */
+  --el-color-primary-light-3: #6140ac;
+  --el-color-primary-light-5: #462e7b;
+  --el-color-primary-light-7: #2a1c4a;
+  --el-color-primary-light-8: #1c1231;
+  --el-color-primary-light-9: #0e0919;
+  --el-color-primary-dark-2: #a27df8;
+}
+
+/* 主按钮：EP 变量机制不支持渐变，背景单独叠气泡同款渐变（hover/active 加深档） */
+.el-button--primary {
+  background: linear-gradient(135deg, #6366f1 0%, #8b5cf6 100%);
+  border: none;
+}
+
+.el-button--primary:hover,
+.el-button--primary:focus {
+  background: linear-gradient(135deg, #4f46e5 0%, #7c3aed 100%);
+}
+
+.el-button--primary:active {
+  background: linear-gradient(135deg, #4338ca 0%, #6d28d9 100%);
+}
+
 /* 亮色主题下遮罩 */
 :root[data-theme='light'] .modal-overlay {
   background: rgba(0, 0, 0, 0.5);

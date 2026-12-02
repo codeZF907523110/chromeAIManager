@@ -368,8 +368,13 @@ export function useAIEngine() {
     context.pageStructure = (pageData ?? undefined) as unknown as typeof context.pageStructure
     context.recentLessons = lessons.value.slice(-3)
 
-    // 模型名注入身份段落：主人明确问"你是什么模型"时 AI 才如实说出（默认身份是星猫，不提模型）
-    const systemPrompt = buildAgentSystemPrompt(context, settingsComposable.getActiveModel()?.name)
+    // 模型名注入身份段落：主人明确问"你是什么模型"时 AI 才如实说出（默认身份是星猫，不提模型）；
+    // 界面语言注入输出语言块（docs/internationalization.md §11）：非中文界面强制 thought/reply 跟随
+    const systemPrompt = buildAgentSystemPrompt(
+      context,
+      settingsComposable.getActiveModel()?.name,
+      i18n.global.locale.value
+    )
     let messages: ChatMessage[]
 
     if (conversationMessages.value) {
@@ -1816,6 +1821,10 @@ export function useAIEngine() {
       image,
       video,
       recordingFile,
+      // 任务块元数据分组（docs/task-block-metadata-grouping.md §2）：agentLoop 进行中
+      // 的 system 消息自动盖任务 ID，渲染层据此合并【本次任务】块，不再匹配文案前缀
+      //（前缀匹配对非中文界面全部失配）。非 system 类型不盖章，维持独立气泡语义。
+      loopId: type === 'system' ? (activeLoopId.value ?? undefined) : undefined,
     }
     messageLog.value.push(msg)
     void persistMessage(msg)

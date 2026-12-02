@@ -1,12 +1,10 @@
 /**
- * 任务块识别前缀集合。
+ * 任务块识别前缀集合（**legacy 兼容层**，docs/task-block-metadata-grouping.md）。
  *
- * 只列出 useAIEngine.ts 里 agentLoop 内部 addMessage('system', ...) 使用的字符串前缀。
- * 块外独立 system 气泡（slash 命令错误、IndexedDB 警告、录制回调
- * 等）使用的字符串不在此集合内，会自然落到普通气泡渲染分支。
- *
- * 维护说明：如新增 agentLoop 内的 system 文案，要同步追加到本集合，否则会被当成
- * 普通气泡展示。
+ * 现行分组依据是消息元数据 loopId（agentLoop 进行中由 addMessage 自动盖上），
+ * 本集合只为无 loopId 的历史消息（旧 IndexedDB 记录）兜底：前缀均为中文，仅
+ * 覆盖中文界面下产生的旧消息；新消息不再走本路径，新增 agentLoop 文案**无需**
+ * 维护此集合。
  */
 export const TASK_BLOCK_PREFIXES: readonly string[] = [
   // 进度提示
@@ -45,7 +43,7 @@ export const TASK_BLOCK_PREFIXES: readonly string[] = [
 ] as const
 
 /**
- * 判断一条 system 气泡文案是否属于 agentLoop 任务块成员。
+ * 判断一条 legacy（无 loopId）system 气泡文案是否属于 agentLoop 任务块成员。
  *
  * 简化策略：startsWith 任一前缀即视为任务块成员。纯字符串匹配无副作用，
  * 渲染层根据这个判定把连续的匹配项打包成 TaskBlock。
